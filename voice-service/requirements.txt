@@ -1,0 +1,14 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic-settings==2.7.1
+httpx==0.28.1
+python-dotenv==1.2.4
+python-multipart==0.0.20
+faster-whisper==1.2.1
+# PyAV 19 removed the `metadata_errors` argument that faster-whisper's audio
+# decoder relies on, so pin the newest compatible release.
+av==18.1.0
+# Date/time parsing for intent understanding (used in a later phase).
+python-dateutil==2.9.0.post0
+dateparser==1.2.0
+pytest==8.3.4

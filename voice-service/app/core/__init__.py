@@ -1,0 +1,1 @@
+"""Core cross-cutting concerns: logging, error handling, and security helpers."""

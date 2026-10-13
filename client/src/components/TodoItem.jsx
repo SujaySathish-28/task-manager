@@ -1,0 +1,5 @@
+function TodoItem({ item, onToggle, onEdit, onDelete, actionLoading }) {
+  return <li className="flex items-center gap-3 border-b border-[#edf2ee] py-4 last:border-0"><input aria-label={`Complete ${item.title}`} type="checkbox" checked={item.isCompleted} disabled={actionLoading} onChange={() => onToggle(item)} className="size-5 accent-[#175c45]" /><p className={`min-w-0 flex-1 break-words text-sm font-semibold ${item.isCompleted ? 'text-[#809389] line-through' : ''}`}>{item.title}</p><button type="button" onClick={() => onEdit(item)} disabled={actionLoading} className="text-xs font-bold text-[#809389] hover:text-[#175c45]">Edit</button><button type="button" onClick={() => onDelete(item)} disabled={actionLoading} className="text-xs font-bold text-[#809389] hover:text-[#a34242]">Delete</button></li>
+}
+
+export default TodoItem

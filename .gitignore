@@ -1,0 +1,11 @@
+node_modules/
+.env
+.env.*
+!.env.example
+dist/
+coverage/
+*.log
+.DS_Store
+voice-service/.venv/
+voice-service/__pycache__/
+voice-service/**/*.pyc

@@ -1,0 +1,9 @@
+import { displayDateTime } from '../utilities/date'
+
+const badgeStyles = { High: 'bg-[#fff0e7] text-[#a95720]', Medium: 'bg-[#fff7df] text-[#92701c]', Low: 'bg-[#e9f3ff] text-[#476b9a]', Pending: 'bg-[#edf2ee] text-[#64756b]', 'In Progress': 'bg-[#e8f0ff] text-[#476b9a]', Completed: 'bg-[#e4f1e9] text-[#175c45]' }
+
+function TaskCard({ task, onEdit, onComplete, onDelete, actionLoading }) {
+  return <article className="rounded-2xl border border-[#dce6de] bg-white p-5 shadow-sm"><div className="flex items-start justify-between gap-4"><div className="min-w-0"><h3 className={`break-words text-lg font-bold ${task.status === 'Completed' ? 'text-[#809389] line-through' : ''}`}>{task.title}</h3><p className="mt-2 whitespace-pre-wrap break-words text-sm leading-6 text-[#718279]">{task.description || 'No description added.'}</p></div><span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-bold ${badgeStyles[task.status]}`}>{task.status}</span></div><div className="mt-5 flex flex-wrap items-center gap-2 text-xs"><span className={`rounded-full px-2.5 py-1 font-bold ${badgeStyles[task.priority]}`}>{task.priority} priority</span><span className="text-[#809389]">{displayDateTime(task.dueDateTime)}</span></div><div className="mt-5 flex gap-4 border-t border-[#edf2ee] pt-4"><button type="button" onClick={() => onEdit(task)} className="text-sm font-bold text-[#175c45]">Edit</button>{task.status !== 'Completed' && <button type="button" disabled={actionLoading} onClick={() => onComplete(task)} className="text-sm font-bold text-[#476b9a] disabled:opacity-50">Complete</button>}<button type="button" disabled={actionLoading} onClick={() => onDelete(task)} className="text-sm font-bold text-[#a34242] disabled:opacity-50">Delete</button></div></article>
+}
+
+export default TaskCard

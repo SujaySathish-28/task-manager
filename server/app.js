@@ -1,0 +1,33 @@
+const cors = require('cors')
+const cookieParser = require('cookie-parser')
+const express = require('express')
+const helmet = require('helmet')
+const { clientUrl, nodeEnv } = require('./config/env')
+const authRoutes = require('./routes/authRoutes')
+const dashboardRoutes = require('./routes/dashboardRoutes')
+const healthRoutes = require('./routes/healthRoutes')
+const taskRoutes = require('./routes/taskRoutes')
+const todoRoutes = require('./routes/todoRoutes')
+const voiceRoutes = require('./routes/voiceRoutes')
+const { errorHandler, notFound } = require('./middleware/errorHandler')
+const { apiRateLimiter } = require('./middleware/apiRateLimiter')
+
+const app = express()
+
+const allowedOrigins = nodeEnv === 'development' ? [clientUrl, 'http://localhost:5173', 'http://127.0.0.1:5173'] : [clientUrl]
+app.use(cors({ origin: (origin, callback) => callback(null, !origin || allowedOrigins.includes(origin) ? origin : false), credentials: true, methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'], allowedHeaders: ['Content-Type', 'X-CSRF-Token'] }))
+app.use(helmet())
+app.use(express.json({ limit: '32kb' }))
+app.use(cookieParser())
+app.use('/api', apiRateLimiter)
+app.get('/', (req, res) => res.json({ message: 'Task Manager API' }))
+app.use('/api/health', healthRoutes)
+app.use('/api/auth', authRoutes)
+app.use('/api/dashboard', dashboardRoutes)
+app.use('/api/tasks', taskRoutes)
+app.use('/api/todolists', todoRoutes)
+app.use('/api/voice', voiceRoutes)
+app.use(notFound)
+app.use(errorHandler)
+
+module.exports = app

@@ -1,0 +1,2 @@
+function ErrorMessage({ message = 'Something went wrong. Please try again.' }) { return <div role="alert" className="rounded-2xl border border-[#f0caca] bg-[#fff6f6] p-4 text-sm text-[#9e3b3b]">{message}</div> }
+export default ErrorMessage

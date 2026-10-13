@@ -9,7 +9,7 @@ from ..services.languages import language_name, normalize_language
 from ..services.speech import transcribe_audio
 from ..services.task_client import forward_command
 
-router = APIRouter(prefix="/api/voice", tags=["voice"])
+router = APIRouter(tags=["voice"])
 
 
 def _with_metadata(payload: dict, metadata: dict[str, object]) -> dict:

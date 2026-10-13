@@ -13,7 +13,17 @@ class Settings(BaseSettings):
     environment: str = "development"
     client_url: str = "http://localhost:5173"
     additional_client_urls: str = ""
+    # Backend Express API base URL (use BACKEND_URL or EXPRESS_API_BASE_URL)
+    backend_url: str = "http://localhost:5000"
     express_api_base_url: str = "http://localhost:5000/api"
+
+    @property
+    def backend_api_base_url(self) -> str:
+        # Prefer BACKEND_URL if set differently; normalize to /api
+        base = self.backend_url.rstrip("/")
+        if base.endswith("/api"):
+            return base
+        return f"{base}/api"
     request_timeout_seconds: float = 15.0
     user_timezone: str = "UTC"
     log_level: str = "INFO"

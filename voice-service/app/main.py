@@ -29,7 +29,8 @@ def create_app() -> FastAPI:
     app.add_middleware(RequestLoggingMiddleware)
     register_exception_handlers(app)
     app.include_router(health_router)
-    app.include_router(voice_router)
+    app.include_router(voice_router, prefix="/api/voice")
+    app.include_router(voice_router, prefix="/voice")
     return app
 
 

@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 AllowedIntent = Literal[
@@ -45,6 +45,23 @@ class VoiceCommandRequest(BaseModel):
     timezone: str | None = Field(default=None, max_length=100)
     language: str | None = Field(default=None, max_length=20)
     command: dict[str, Any] | None = None
+
+
+class TaskPayload(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    status: str | None = None
+    priority: str | None = None
+    dueDateTime: str | None = None
+    tags: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _trim_strings(self) -> "TaskPayload":
+        if self.title is not None and isinstance(self.title, str):
+            self.title = self.title.strip() or None
+        if self.description is not None and isinstance(self.description, str):
+            self.description = self.description.strip() or None
+        return self
 
 
 class VoiceCommandResult(BaseModel):

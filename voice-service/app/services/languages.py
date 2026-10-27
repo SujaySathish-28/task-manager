@@ -64,17 +64,87 @@ SUPPORTED_LANGUAGES: dict[str, str] = {
 
 DEFAULT_LANGUAGE = "en"
 
+# ElevenLabs Scribe returns ISO 639-3 codes (for example ``eng``), while the
+# rest of the service and the browser use ISO 639-1 (``en``).
+ISO_639_3_TO_1: dict[str, str] = {
+    "afr": "af",
+    "amh": "am",
+    "ara": "ar",
+    "asm": "as",
+    "aze": "az",
+    "ben": "bn",
+    "bul": "bg",
+    "cat": "ca",
+    "ces": "cs",
+    "cze": "cs",
+    "dan": "da",
+    "deu": "de",
+    "ger": "de",
+    "ell": "el",
+    "gre": "el",
+    "eng": "en",
+    "fas": "fa",
+    "per": "fa",
+    "fin": "fi",
+    "fra": "fr",
+    "fre": "fr",
+    "guj": "gu",
+    "heb": "he",
+    "hin": "hi",
+    "hrv": "hr",
+    "hun": "hu",
+    "ind": "id",
+    "ita": "it",
+    "jpn": "ja",
+    "kan": "kn",
+    "kaz": "kk",
+    "kor": "ko",
+    "mal": "ml",
+    "mar": "mr",
+    "msa": "ms",
+    "may": "ms",
+    "nep": "ne",
+    "nld": "nl",
+    "dut": "nl",
+    "nor": "no",
+    "ori": "or",
+    "pan": "pa",
+    "pol": "pl",
+    "por": "pt",
+    "ron": "ro",
+    "rum": "ro",
+    "rus": "ru",
+    "sin": "si",
+    "slk": "sk",
+    "slo": "sk",
+    "spa": "es",
+    "swa": "sw",
+    "swe": "sv",
+    "tam": "ta",
+    "tel": "te",
+    "tha": "th",
+    "tur": "tr",
+    "ukr": "uk",
+    "urd": "ur",
+    "vie": "vi",
+    "zho": "zh",
+    "chi": "zh",
+}
+
 
 def normalize_language(value: str | None) -> str | None:
     """Return a lowercase ISO 639-1 code from a raw language value.
 
-    Handles common shapes such as ``"en"``, ``"EN"``, ``"en-US"``, ``"hi_IN"``.
+    Handles common shapes such as ``"en"``, ``"EN"``, ``"en-US"``, ``"hi_IN"``
+    and the ISO 639-3 codes returned by ElevenLabs Scribe.
     Returns ``None`` when the value is empty or unusable.
     """
     if not value or not isinstance(value, str):
         return None
     code = value.strip().lower().replace("_", "-").split("-", 1)[0]
-    return code or None
+    if not code:
+        return None
+    return ISO_639_3_TO_1.get(code, code)
 
 
 def language_name(code: str | None) -> str:

@@ -9,29 +9,21 @@ task-manager/
   client/
     src/components/   Reusable layout, loading, and error UI
     src/pages/         Route-level screens
-    src/context/       Shared React state for future features
-    src/hooks/         Reusable React hooks for future features
-    src/services/      Axios, auth, task, To-Do, dashboard, and voice clients
-    src/utilities/     Frontend helpers for future features
+    src/context/       Shared authentication state
+    src/hooks/         Speech recognition, voice recording, and UI hooks
+    src/services/      Axios, auth, account, task, To-Do, dashboard, and voice clients
+    src/utilities/     Frontend helpers
   server/
     config/            Environment and database setup
     controllers/       Request handlers
     middleware/        Error and request middleware
     models/            User, Session, Task, To-Do, and VoiceCommand models
     routes/            Auth, dashboard, task, To-Do, and voice routes
-    services/          Sessions and validated voice command execution
-    utilities/         Backend helpers for future features
+    services/          Sessions, accounts, and validated voice command execution
+    utilities/         Backend validation, response, and timezone helpers
   voice-service/
-    app/
-      main.py            FastAPI app factory and ASGI entrypoint
-      config.py          Environment-driven settings
-      core/              Logging, error handling, security, request middleware
-      routes/            Health and voice HTTP routes
-      services/          Speech recognition, language metadata, intent, Express client
-      schemas/           Pydantic request/response models
-    tests/               Pytest suite (health, speech, language, API)
-    requirements.txt     Pinned Python dependencies
-    .env.example         Configuration template
+    app/                FastAPI service entrypoint
+    requirements.txt    Pinned Python dependencies
 ```
 
 ## Install and configure
@@ -45,59 +37,67 @@ npm install
 cd ../client
 Copy-Item .env.example .env
 npm install
+cd ../voice-service
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
 Update `server/.env` with your MongoDB connection string. For local MongoDB, `mongodb://127.0.0.1:27017/task-manager` works. For MongoDB Atlas, replace `MONGODB_URI` with the SRV connection string and allow your development IP in Atlas Network Access. Use a long random `AUTH_SECRET`. For a cross-site HTTPS deployment, set `COOKIE_SAME_SITE=none`, `NODE_ENV=production`, and serve both frontend and API over HTTPS. Never commit either `.env` file.
 
 ## Run locally
 
-Use two terminals:
+Use three terminals:
 
 ```powershell
-# terminal 1
+# terminal 1 - Express API
 cd server
 npm run dev
 ```
 
 ```powershell
-# terminal 2
+# terminal 2 - React client
 cd client
 npm run dev
 ```
 
+```powershell
+# terminal 3 - FastAPI voice gateway
+npm run dev:voice
+```
+
 Open `http://localhost:5173`. Verify the API at `http://localhost:5000/api/health`; it should return HTTP 200 JSON with `status: "ok"`. The client API base URL is controlled by `client/.env` using `VITE_API_URL`.
+
+The client proxies `/voice-service` to `http://127.0.0.1:8001` in development, so browser cookies and CSRF checks work without cross-origin configuration. On this laptop port 8000 is used by Docker Desktop, which is why the voice service defaults to 8001.
 
 For production server startup, run `npm start` inside `server`. Build the frontend with `npm run build` inside `client` and preview it with `npm run preview`.
 
-## Voice service (FastAPI) setup
-
-The independent FastAPI service provides multilingual speech-to-text with automatic language detection (`POST /voice/transcribe`) and a `/voice/command` endpoint that forwards an authenticated command to the existing Express API. It never connects to MongoDB directly. The default `WHISPER_MODEL=small` is multilingual; the English-only `*.en` models must not be used. Leave `WHISPER_LANGUAGE` empty to auto-detect the spoken language on every request, or set it to a supported ISO 639-1 code (for example `hi`, `kn`, `te`) to force a language. Command interpretation and execution remain in the authenticated Express service, so no task-management logic is duplicated.
+## Voice service setup
 
 ```powershell
-# Windows (PowerShell)
 cd voice-service
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env
-python -m uvicorn app.main:app --reload --port 8000
+python -m uvicorn app.main:app --reload --port 8001
 ```
 
-```bash
-# Linux / macOS
-cd voice-service
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-cp .env.example .env
-python -m uvicorn app.main:app --reload --port 8000
+Check `http://localhost:8001/health` or the proxied `http://localhost:5173/voice-service/health`. On macOS/Linux, activate with `source .venv/bin/activate`. The FastAPI service must not receive MongoDB credentials or modify application data directly. If port 8001 is also busy, change the port in both the run command and the Vite proxy target.
+
+The React assistant listens continuously using the browser Web Speech API, displays interim text live, and sends each finalized phrase to FastAPI. FastAPI tries the configured OpenAI-compatible intent provider, then its rule parser fallback; it returns an action preview, and only a user-confirmed action is forwarded to authenticated Express. The optional `/voice/transcribe` endpoint accepts MediaRecorder audio and uses the cached CPU faster-whisper model. The main live interaction uses browser recognition for lower latency; recorded audio is the Python transcription fallback.
+
+To enable broad multilingual interpretation, set these in `voice-service/.env`:
+
+```env
+LLM_PROVIDER=openai-compatible
+LLM_API_URL=https://api.openai.com/v1/chat/completions
+LLM_MODEL=gpt-4o-mini
+LLM_API_KEY=<your-provider-key>
 ```
 
-Check `http://localhost:8000/health`; it must return HTTP 200 `{"status":"ok"}`. Run the unit tests with `python -m pytest` from `voice-service`. The FastAPI service must not receive MongoDB credentials or modify application data directly. It binds port `8000` and runs as a separate process, so it does not affect the Express server on port `5000`.
-
-Phase status: React/Vite, Express, MongoDB, environment examples, README, and the FastAPI voice service with multilingual speech recognition and language detection are implemented and verified. The existing project uses secure cookie sessions rather than JWT; migrating that working authentication contract is intentionally deferred to the authentication phase rather than silently replacing it during setup.
+The key stays in Python and never enters the frontend bundle. Without these settings, the assistant reports that it is using the finite rule-based fallback; it does not claim to understand arbitrary natural language. Never send provider keys through chat or commit them.
 
 ## Deployment configuration
 
@@ -121,11 +121,12 @@ Frontend production variable:
 
 ```env
 VITE_API_URL=https://your-api.example.com/api
+VITE_VOICE_API_URL=/voice-service
 ```
 
 Set `CLIENT_URL` to the exact frontend origin. `COOKIE_SAME_SITE=none` requires HTTPS and is appropriate when frontend and API are on different sites; local development uses `lax`. Never place `AUTH_SECRET`, `AI_API_KEY`, or MongoDB credentials in the client environment. Use a platform secret manager. Configure MongoDB Atlas Network Access for the backend’s outbound IP and create a least-privilege database user.
 
-For deployment, build `client` with `npm run build` and serve its `dist` directory from a static host such as Azure Static Web Apps, Vercel, or Netlify. Deploy `server` as a Node service such as Azure App Service, Render, or Railway with `npm start`. Terminate TLS at the platform, forward HTTPS traffic, and ensure the API’s `CLIENT_URL`, cookie settings, and frontend `VITE_API_URL` match the deployed origins. The health check is `GET /api/health` and should be used for readiness checks.
+For deployment, build `client` with `npm run build` and serve its `dist` directory from a static host such as Azure Static Web Apps, Vercel, or Netlify. Deploy `server` as a Node service such as Azure App Service, Render, or Railway with `npm start`. Deploy `voice-service` with `uvicorn app.main:app --host 0.0.0.0 --port 8001` and reverse-proxy the frontend origin’s `/voice-service/*` path to it, stripping the `/voice-service` prefix. Keeping the voice service same-origin is required for the forwarded session cookies and CSRF header to work reliably. Terminate TLS at the platform, forward HTTPS traffic, and ensure the API’s `CLIENT_URL`, cookie settings, and frontend `VITE_API_URL`/`VITE_VOICE_API_URL` match the deployed origins. The API health check is `GET /api/health`; the voice health check is `GET /health` behind the proxy.
 
 ## Authentication API
 
@@ -186,7 +187,7 @@ Authenticated application routes are rendered inside the shared responsive layou
 /tasks             Scheduled task management
 /todo-lists        To-Do list overview
 /todo-lists/:id    Independent checklist items
-/voice-assistant   Prepared UI location for future voice commands
+/voice-assistant   Live speech, transcription, previews, and confirmed voice actions
 /settings          Authenticated profile settings
 ```
 
@@ -206,15 +207,16 @@ Task writes require the authenticated session and CSRF header. Every query inclu
 
 ## Voice assistant
 
-The protected `/voice-assistant` route uses the browser Web Speech API when available. Recognition starts only after the microphone button is pressed, uses a single utterance with interim and final transcript handling, and is aborted on stop or unmount. The page reports permission, unsupported-browser, silence, network, and timeout errors. The SpeechSynthesis API reads listening/confirmation feedback when available.
+The protected `/voice-assistant` route uses the browser Web Speech API when available. Recognition starts only after the microphone button is pressed, runs continuously with interim transcript updates, and submits each finalized phrase as a conversation turn. The assistant pauses listening while interpreting/speaking and resumes after a clarification or completed operation; a pending action waits for explicit user confirmation. The page handles permission, unsupported-browser, silence, network, and startup timeout errors. The SpeechSynthesis API reads conversational responses and verified operation results. A MediaRecorder-to-Whisper clip mode is also available as a Python transcription fallback.
 
-The voice page sends a transcript to `POST /api/voice/command` for server-side interpretation. The first request returns a structured preview. A second request must submit that validated command with `confirmed: true`; deletes always require explicit confirmation. Raw or parsed speech never bypasses ownership or directly executes database queries, and no audio is stored. Test manually in Chrome or Edge by allowing the microphone, speaking “Create a task named Study,” confirming the preview, stopping during listening, clearing the transcript, denying permission, and trying an unsupported browser.
+The voice page sends finalized transcripts to FastAPI `POST /voice/command`; recorded audio can use `POST /voice/transcribe`. The first command response is preview-only. A second request must submit the validated command with `confirmed: true`; Express remains responsible for session validation, ownership, and database changes. Destructive actions always require explicit confirmation. Raw speech never directly modifies data, and audio is written only to a temporary file and removed after transcription.
 
 ```http
-POST /api/voice/command
+POST /voice/command
+POST /voice/transcribe (multipart file upload)
 ```
 
-The route supports rule-based fallback commands when no AI provider is configured. Provider JSON is validated against the allowed action schema, provider calls have a timeout, requests are rate-limited, command IDs prevent duplicate retries, and missing timezone/date information produces clarification rather than a silent guess.
+The service supports rule-based fallback when no provider is configured. Provider JSON is validated against the allowed action schema, provider calls have a timeout, requests are rate-limited, command IDs prevent duplicate retries, and missing timezone/date information produces clarification rather than a silent guess. Provider-generated actions are not trusted for user identity or object ownership.
 
 ### Microphone troubleshooting
 
@@ -232,16 +234,11 @@ npm run test:integration
 cd ../client
 npm run lint
 npm run build
-cd ../voice-service
-.\.venv\Scripts\Activate.ps1
-python -m pytest
 ```
-
-The voice-service suite runs without downloading a model: it injects a fake transcriber to verify audio validation, language handling, and the HTTP contract.
 
 The integration suite covers authentication, password hashing, protected routes, dashboard access, task CRUD, To-Do CRUD and ownership, cascade deletion, voice preview/execution, and invalid voice actions. Do not point `TEST_MONGODB_URI` at production.
 
-To enable a server-side OpenAI-compatible provider, set `AI_PROVIDER`, `AI_API_KEY`, `AI_API_URL`, and `AI_MODEL` in `server/.env`. The browser never receives the key. When those values are absent, the server uses its deterministic rule parser for supported commands. The server validates provider JSON against the allowed action schema, scopes every execution through the authenticated user, and stores command IDs briefly to prevent duplicate retries.
+FastAPI provider settings are `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL`, and `LLM_MODEL` in `voice-service/.env`. The browser never receives the key. With no provider configured, Python and Express use their finite deterministic fallback parsers; broad paraphrased English requires a configured provider. FastAPI can return conversational (non-tool) responses, but only allowlisted task/To-Do actions are sent to Express. Provider output is validated against the Python and Express schemas, and all execution is scoped through the authenticated Express session.
 
 ## Foundation checklist
 
@@ -279,5 +276,4 @@ To enable a server-side OpenAI-compatible provider, set `AI_PROVIDER`, `AI_API_K
 
 - Browser speech recognition and speech synthesis vary by browser and usually work best in Chromium browsers over HTTPS.
 - The rule parser intentionally supports a finite command grammar; connect and test a configured provider for broader language understanding.
-- The current Settings page displays profile information but does not yet edit account settings.
-- Existing React effect lint warnings remain in data-fetching pages; they do not block the production build or current tests.
+- The voice assistant depends on browser speech recognition for live conversation; recorded audio falls back to Python Whisper and is slower on CPU-only laptops.

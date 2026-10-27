@@ -6,6 +6,7 @@ const { sendSuccess, createError } = require('../utilities/response')
 const { normalizeEmail, validateLogin, validateSignup } = require('../utilities/validation')
 
 const publicUser = (user) => ({ id: user._id, name: user.name, email: user.email, createdAt: user.createdAt, updatedAt: user.updatedAt })
+const DUMMY_PASSWORD_HASH = '$2b$12$fbQ4s/.qCEmemt9lwi.cfugTemsuruKJ0ZeuOhtVcHBJHeNmEmfJK'
 
 const csrf = (req, res) => sendSuccess(res, 200, { csrfToken: req.cookies.tm_csrf || null })
 
@@ -29,7 +30,8 @@ const login = async (req, res, next) => {
     const validationError = validateLogin(req.body)
     if (validationError) return next(createError(validationError, 422))
     const user = await User.findOne({ email: normalizeEmail(req.body.email) }).select('+passwordHash')
-    if (!user || !(await bcrypt.compare(req.body.password, user.passwordHash))) return next(createError('Invalid email or password.', 401))
+    const passwordMatches = await bcrypt.compare(req.body.password, user?.passwordHash || DUMMY_PASSWORD_HASH)
+    if (!user || !passwordMatches) return next(createError('Invalid email or password.', 401))
     const sessionToken = await createSession(user._id)
     setSessionCookies(res, sessionToken)
     sendSuccess(res, 200, { user: publicUser(user) }, 'Logged in successfully.')

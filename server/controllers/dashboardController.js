@@ -2,15 +2,13 @@ const Task = require('../models/Task')
 const TodoItem = require('../models/TodoItem')
 const TodoList = require('../models/TodoList')
 const { sendSuccess } = require('../utilities/response')
+const { localDayRange } = require('../utilities/timezone')
 
 const getDashboardSummary = async (req, res, next) => {
   try {
     const userId = req.user._id
     const now = new Date()
-    const todayStart = new Date(now)
-    todayStart.setUTCHours(0, 0, 0, 0)
-    const tomorrow = new Date(todayStart)
-    tomorrow.setUTCDate(tomorrow.getUTCDate() + 1)
+    const { start: todayStart, end: tomorrow } = localDayRange(req.query.timezone, now)
     const taskQuery = { userId }
     const [taskCounts, todayTasks, upcomingTasks, recentTasks, lists, todoCounts] = await Promise.all([
       Task.aggregate([{ $match: taskQuery }, { $group: { _id: '$status', count: { $sum: 1 } } }]),

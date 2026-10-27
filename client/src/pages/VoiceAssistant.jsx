@@ -3,10 +3,46 @@ import { Link } from 'react-router-dom'
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition'
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder'
 import { speak, speakRemote, speechSynthesisSupported, stopSpeaking } from '../services/speechService'
+import { listTasks } from '../services/taskService'
+import { listTodoLists } from '../services/todoService'
 import { getVoiceServiceHealth, interpretVoiceAudio, interpretVoiceCommand } from '../services/voiceService'
 
 const dateText = (value) => value ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value)) : 'Not set'
+const dueText = (value) => value ? new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(value)) : 'No deadline'
+const statusTone = { Pending: 'bg-[#fff4df] text-[#a9631f]', 'In Progress': 'bg-[#e8eff9] text-[#476b9a]' }
+const progressPercent = (progress) => progress?.total ? Math.round((progress.completed / progress.total) * 100) : 0
 const makeCommandId = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`
+
+function DashboardMetric({ value, label }) {
+  return <div className="rounded-xl bg-[#f4f7f4] p-3"><p className="text-2xl font-bold text-[#175c45]">{value}</p><p className="mt-1 text-xs font-semibold text-[#718279]">{label}</p></div>
+}
+
+function VoiceDashboard({ tasks, lists, loading, error, onRetry }) {
+  const pending = tasks.filter((task) => task.status === 'Pending').length
+  const inProgress = tasks.filter((task) => task.status === 'In Progress').length
+  const itemsLeft = lists.reduce((sum, list) => sum + Math.max((list.progress?.total || 0) - (list.progress?.completed || 0), 0), 0)
+  const visibleTasks = tasks.slice(0, 5)
+  return <section aria-labelledby="voice-dashboard-heading" className="mt-8 rounded-2xl border border-[#dce6de] bg-white p-5 shadow-sm sm:p-6">
+    <div className="flex items-center justify-between gap-4">
+      <div><p className="text-xs font-bold uppercase tracking-[0.16em] text-[#809389]">Your workspace</p><h2 id="voice-dashboard-heading" className="mt-1 text-lg font-bold">Still to do</h2></div>
+      <button type="button" onClick={onRetry} disabled={loading} className="rounded-lg border border-[#cddbd0] px-3 py-2 text-xs font-bold text-[#64756b] disabled:opacity-40">{loading ? 'Loading…' : 'Refresh'}</button>
+    </div>
+    {loading ? <div className="mt-5 grid gap-4 md:grid-cols-2"><div className="h-48 animate-pulse rounded-xl bg-[#edf2ee]" /><div className="h-48 animate-pulse rounded-xl bg-[#edf2ee]" /></div> : error ? <div className="mt-5 rounded-xl bg-[#fff0f0] p-3 text-sm font-semibold text-[#a34242]"><p>{error}</p><button type="button" onClick={onRetry} className="mt-2 font-bold underline">Try again</button></div> : <>
+      <div className="mt-5 grid grid-cols-3 gap-3"><DashboardMetric value={pending} label="Pending tasks" /><DashboardMetric value={inProgress} label="In progress" /><DashboardMetric value={itemsLeft} label="Checklist items left" /></div>
+      <div className="mt-5 grid gap-5 lg:grid-cols-2">
+        <div>
+          <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-bold">Tasks to complete</h3><Link to="/tasks" className="text-xs font-bold text-[#175c45]">All tasks -&gt;</Link></div>
+          {visibleTasks.length ? <ul className="mt-2">{visibleTasks.map((task) => <li key={task._id}><Link to="/tasks" className="flex items-center justify-between gap-3 border-b border-[#edf2ee] py-2.5 last:border-0"><div className="min-w-0"><p className="truncate text-sm font-semibold">{task.title}</p><p className="mt-0.5 text-xs text-[#809389]">{dueText(task.dueDateTime)}</p></div><span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${statusTone[task.status] || 'bg-[#edf2ee] text-[#64756b]'}`}>{task.status}</span></Link></li>)}</ul> : <p className="mt-4 rounded-xl bg-[#e4f1e9] p-3 text-sm font-semibold text-[#175c45]">Everything is complete. Nice work.</p>}
+          {tasks.length > visibleTasks.length && <Link to="/tasks" className="mt-2 inline-block text-xs font-bold text-[#175c45]">{tasks.length - visibleTasks.length} more tasks -&gt;</Link>}
+        </div>
+        <div>
+          <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-bold">To-Do lists</h3><Link to="/todo-lists" className="text-xs font-bold text-[#175c45]">All lists -&gt;</Link></div>
+          {lists.length ? <ul className="mt-2">{lists.map((list) => <li key={list._id}><Link to={`/todo-lists/${list._id}`} className="block border-b border-[#edf2ee] py-2.5 last:border-0"><div className="flex justify-between gap-3 text-sm"><span className="truncate font-semibold">{list.name}</span><span className="shrink-0 text-xs font-bold text-[#809389]">{list.progress?.completed || 0}/{list.progress?.total || 0}</span></div><div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#edf2ee]"><div className="h-full rounded-full bg-[#5eaa7b]" style={{ width: `${progressPercent(list.progress)}%` }} /></div></Link></li>)}</ul> : <p className="mt-4 rounded-xl bg-[#f4f7f4] p-3 text-sm text-[#718279]">No To-Do lists yet. <Link to="/todo-lists" className="font-bold text-[#175c45]">Create one -&gt;</Link></p>}
+        </div>
+      </div>
+    </>}
+  </section>
+}
 
 function VoiceAssistant() {
   const [preview, setPreview] = useState(null)
@@ -22,6 +58,10 @@ function VoiceAssistant() {
   const [recognitionLanguage] = useState(() => (typeof navigator !== 'undefined' && navigator.language) || 'en-US')
   const [aiConfigured, setAiConfigured] = useState(null)
   const [ttsConfigured, setTtsConfigured] = useState(null)
+  const [dashboardTasks, setDashboardTasks] = useState([])
+  const [dashboardLists, setDashboardLists] = useState([])
+  const [dashboardLoading, setDashboardLoading] = useState(true)
+  const [dashboardError, setDashboardError] = useState('')
   const conversationRef = useRef([])
   const requestQueueRef = useRef(Promise.resolve())
   const startListeningRef = useRef(null)
@@ -169,6 +209,38 @@ function VoiceAssistant() {
     return () => { active = false }
   }, [])
 
+  const loadDashboard = useCallback(async () => {
+    try {
+      const [pendingResponse, inProgressResponse, listsResponse] = await Promise.all([
+        listTasks({ status: 'Pending', limit: 100 }),
+        listTasks({ status: 'In Progress', limit: 100 }),
+        listTodoLists(),
+      ])
+      const tasks = [...pendingResponse.data.data.tasks, ...inProgressResponse.data.data.tasks]
+      tasks.sort((first, second) => {
+        if (!first.dueDateTime && !second.dueDateTime) return 0
+        if (!first.dueDateTime) return 1
+        if (!second.dueDateTime) return -1
+        return new Date(first.dueDateTime) - new Date(second.dueDateTime)
+      })
+      setDashboardTasks(tasks)
+      setDashboardLists(listsResponse.data.data.lists)
+      setDashboardError('')
+    } catch (requestError) {
+      setDashboardError(requestError.response?.data?.error?.message || 'Your task overview could not be loaded.')
+    } finally {
+      setDashboardLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- fetching from the API is an external-system sync; state is only set after the await settles.
+    loadDashboard()
+    const refresh = () => { setDashboardLoading(true); loadDashboard() }
+    window.addEventListener('tasks:refresh', refresh)
+    return () => window.removeEventListener('tasks:refresh', refresh)
+  }, [loadDashboard])
+
   const clearConversation = () => {
     stopSpeaking()
     setFinalTranscript('')
@@ -242,6 +314,8 @@ function VoiceAssistant() {
         </div>
         <Link to="/tasks" className="text-sm font-bold text-[#175c45]">Open tasks -&gt;</Link>
       </header>
+
+      <VoiceDashboard tasks={dashboardTasks} lists={dashboardLists} loading={dashboardLoading} error={dashboardError} onRetry={() => { setDashboardLoading(true); setDashboardError(''); loadDashboard() }} />
 
       <div className="mt-8 grid gap-6 lg:grid-cols-[260px_1fr]">
         <aside className="rounded-2xl border border-[#dce6de] bg-white p-6 text-center shadow-sm">

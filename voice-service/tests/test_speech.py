@@ -5,6 +5,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.datastructures import Headers, UploadFile
 
+from app.config import settings
 from app.services import speech
 
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
@@ -118,3 +119,61 @@ def test_missing_model_dependency_surfaces_503(monkeypatch):
     with pytest.raises(HTTPException) as excinfo:
         asyncio.run(speech.transcribe_audio(_upload()))
     assert excinfo.value.status_code == 503
+
+
+class _FakeElevenResponse:
+    status_code = 200
+
+    def json(self):
+        return {
+            "text": "Create a task named Study",
+            "language_code": "eng",
+            "language_probability": 0.99,
+            "audio_duration_secs": 2.4,
+        }
+
+
+class _FakeElevenClient:
+    def __init__(self):
+        self.calls = []
+
+    async def post(self, url, data=None, files=None):
+        self.calls.append({"url": url, "data": data, "files": files})
+        return _FakeElevenResponse()
+
+
+def _use_elevenlabs(monkeypatch):
+    client = _FakeElevenClient()
+    monkeypatch.setattr(settings, "stt_provider", "elevenlabs")
+    monkeypatch.setattr(settings, "elevenlabs_api_key", "test-key")
+    monkeypatch.setattr(speech, "get_elevenlabs_client", lambda: client)
+    return client
+
+
+def test_elevenlabs_stt_is_preferred(monkeypatch):
+    client = _use_elevenlabs(monkeypatch)
+    result = asyncio.run(speech.transcribe_audio(_upload(), "en"))
+    assert result.text == "Create a task named Study"
+    assert result.provider == "elevenlabs"
+    assert result.language == "en"
+    assert result.language_name == "English"
+    assert client.calls[0]["url"] == "/v1/speech-to-text"
+    assert client.calls[0]["data"]["model_id"] == "scribe_v2"
+    assert client.calls[0]["data"]["language_code"] == "en"
+
+
+def test_elevenlabs_failure_falls_back_to_local(monkeypatch):
+    class _BadResponse:
+        status_code = 503
+
+    class _BadClient:
+        async def post(self, *args, **kwargs):
+            return _BadResponse()
+
+    monkeypatch.setattr(settings, "stt_provider", "elevenlabs")
+    monkeypatch.setattr(settings, "elevenlabs_api_key", "test-key")
+    monkeypatch.setattr(speech, "get_elevenlabs_client", lambda: _BadClient())
+    _install(monkeypatch, [_FakeSegment("local transcript")])
+    result = asyncio.run(speech.transcribe_audio(_upload()))
+    assert result.text == "local transcript"
+    assert result.provider == "local"

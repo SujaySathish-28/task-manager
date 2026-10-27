@@ -9,3 +9,5 @@ coverage/
 voice-service/.venv/
 voice-service/__pycache__/
 voice-service/**/*.pyc
+.pytest_cache/
+**/.pytest_cache/

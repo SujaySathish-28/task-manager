@@ -1,9 +1,10 @@
 const express = require('express')
 const { requireAuth } = require('../middleware/authMiddleware')
+const { ensureCsrfCookie, requireCsrf } = require('../middleware/csrfMiddleware')
 const { createTodoItem, createTodoList, deleteTodoItem, deleteTodoList, getTodoList, listTodoLists, updateTodoItem, updateTodoList } = require('../controllers/todoController')
 
 const router = express.Router()
-router.use(requireAuth)
+router.use(requireAuth, ensureCsrfCookie, requireCsrf)
 router.get('/', listTodoLists)
 router.post('/', createTodoList)
 router.get('/:id', getTodoList)

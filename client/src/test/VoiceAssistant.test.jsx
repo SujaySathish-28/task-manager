@@ -17,8 +17,13 @@ const speechService = vi.hoisted(() => ({
   stopSpeaking: vi.fn(),
 }))
 
+const taskService = vi.hoisted(() => ({ listTasks: vi.fn() }))
+const todoService = vi.hoisted(() => ({ listTodoLists: vi.fn() }))
+
 vi.mock('../services/voiceService', () => voiceService)
 vi.mock('../services/speechService', () => speechService)
+vi.mock('../services/taskService', () => taskService)
+vi.mock('../services/todoService', () => todoService)
 
 const body = (data, message = '') => ({ data: { success: true, data, error: null, message } })
 
@@ -56,6 +61,12 @@ describe('VoiceAssistant', () => {
     voiceService.interpretVoiceAudio.mockResolvedValue(previewBody({ action: 'create_task', target: 'task', title: 'Study', dueDateTime: null, listName: null }))
     voiceService.transcribeVoiceAudio.mockResolvedValue({ data: { transcript: 'Create a task named Study' } })
     speechService.speakRemote.mockResolvedValue(false)
+    taskService.listTasks.mockImplementation(({ status }) => Promise.resolve(body({
+      tasks: status === 'Pending'
+        ? [{ _id: 'p1', title: 'Finish report', status: 'Pending', dueDateTime: null }]
+        : [{ _id: 'p2', title: 'Review notes', status: 'In Progress', dueDateTime: '2026-11-01T09:00:00.000Z' }],
+    })))
+    todoService.listTodoLists.mockResolvedValue(body({ lists: [{ _id: 'l1', name: 'Weekly groceries', progress: { completed: 1, total: 3 } }] }))
   })
 
   afterEach(() => {
@@ -69,6 +80,16 @@ describe('VoiceAssistant', () => {
     renderPage()
     expect(screen.getByLabelText('Manual voice command')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Send' })).toBeInTheDocument()
+  })
+
+  it('shows unfinished tasks and To-Do lists in the dashboard', async () => {
+    renderPage()
+
+    expect(await screen.findByRole('heading', { name: 'Still to do' })).toBeInTheDocument()
+    expect(await screen.findByText('Finish report')).toBeInTheDocument()
+    expect(screen.getByText('Review notes')).toBeInTheDocument()
+    expect(screen.getByText('Weekly groceries')).toBeInTheDocument()
+    expect(screen.getByText('1/3')).toBeInTheDocument()
   })
 
   it('previews an interpreted command instead of executing it', async () => {

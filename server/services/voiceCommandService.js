@@ -5,9 +5,10 @@ const TodoItem = require('../models/TodoItem')
 const VoiceCommand = require('../models/VoiceCommand')
 const { aiApiKey, aiApiUrl, aiModel, aiProvider } = require('../config/env')
 const { createError } = require('../utilities/response')
+const { parseDateFilter } = require('../utilities/taskValidation')
 const { validateVoiceCommand } = require('../utilities/voiceCommandValidation')
 
-const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const escapeRegex = (value) => String(value ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const publicDoc = (value) => value?.toObject ? value.toObject() : value
 const localParts = (date, timeZone) => Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date).filter(({ type }) => type !== 'literal').map(({ type, value }) => [type, Number(value)]))
 const zonedDate = (year, month, day, hour, minute, timeZone) => {
@@ -52,7 +53,7 @@ const ruleParse = (transcript, timeZone) => {
   match = text.match(/^delete (?:the )?task(?: named| called| titled)? (.+)$/i)
   if (match) return validateVoiceCommand({ action: 'delete_task', target: 'task', title: match[1].trim(), needsClarification: false, clarificationQuestion: null })
   match = text.match(/^(?:change|reschedule) (?:my )?(.+?) task to (.+)$/i)
-  if (match) { const date = parseDateTime(`today at ${match[2]}`, timeZone); return validateVoiceCommand({ action: 'update_task', target: 'task', title: match[1].trim(), dueDateTime: date?.value || null, needsClarification: Boolean(date?.needsClarification), clarificationQuestion: date?.clarificationQuestion || null }) }
+  if (match) { const date = parseDateTime(match[2], timeZone); return validateVoiceCommand({ action: 'update_task', target: 'task', title: match[1].trim(), dueDateTime: date?.value || null, needsClarification: Boolean(date?.needsClarification), clarificationQuestion: date?.clarificationQuestion || null }) }
   match = text.match(/^(?:create|add) (?:a )?(?:to-do )?list(?: named| called| titled)? (.+)$/i)
   if (match) return validateVoiceCommand({ action: 'create_todo_list', target: 'todo_list', listName: match[1].trim(), needsClarification: false, clarificationQuestion: null })
   match = text.match(/^add (.+?) to my (.+?) list$/i)
@@ -86,32 +87,57 @@ const findOneOrClarify = async (model, query, label) => {
   return { value: matches[0] }
 }
 
-const executeCommand = async (command, userId, confirmed = false) => {
+const executeCommand = async (command, userId, confirmed = false, timeZone) => {
   const userQuery = { userId }
   if (command.action.startsWith('delete_') && !confirmed) return { requiresConfirmation: true, message: 'This deletion requires explicit confirmation.', command }
   if (command.action === 'create_task') {
-    const task = await Task.create({ userId, title: command.title, description: command.description || '', dueDateTime: command.dueDateTime, priority: command.priority, status: command.status })
+    const task = await Task.create({ userId, title: command.title, description: command.description ?? '', dueDateTime: command.dueDateTime, ...(command.priority && { priority: command.priority }), ...(command.status && { status: command.status }) })
     return { message: 'Your task has been created.', data: { task: publicDoc(task) } }
   }
   if (command.action === 'list_tasks') {
-    const tasks = await Task.find({ ...userQuery, ...(command.status ? { status: command.status } : {}) }).sort({ dueDateTime: 1, createdAt: -1 }).limit(20)
-    return { message: `I found ${tasks.length} task${tasks.length === 1 ? '' : 's'}.`, data: { tasks: tasks.map(publicDoc) } }
+    const dueFilter = {}
+    const from = parseDateFilter(command.dateFrom, 'dateFrom', timeZone)
+    const to = parseDateFilter(command.dateTo, 'dateTo', timeZone)
+    if (from || to) dueFilter.dueDateTime = { ...(from && { $gte: from }), ...(to && { $lte: to }) }
+    const query = { ...userQuery, ...(command.status ? { status: command.status } : {}), ...dueFilter }
+    const [tasks, total] = await Promise.all([
+      Task.find(query).sort({ dueDateTime: 1, createdAt: -1 }).limit(20),
+      Task.countDocuments(query),
+    ])
+    return { message: `I found ${total} task${total === 1 ? '' : 's'}.`, data: { tasks: tasks.map(publicDoc), total } }
   }
-  if (['update_task', 'complete_task', 'delete_task'].includes(command.action)) {
+  if (['update_task', 'complete_task', 'delete_task', 'get_task'].includes(command.action)) {
     const found = command.targetItemId && mongoose.isValidObjectId(command.targetItemId) ? { value: await Task.findOne({ ...userQuery, _id: command.targetItemId }) } : await findOneOrClarify(Task, { ...userQuery, title: new RegExp(`^${escapeRegex(command.title)}$`, 'i') }, 'Task')
     if (found.clarification) return found
     if (!found.value) throw createError('Task was not found.', 404)
+    if (command.action === 'get_task') {
+      const task = publicDoc(found.value)
+      return { message: `Your ${task.title} task is ${task.status === 'Completed' ? 'completed' : `not completed (${task.status})`}.`, data: { task } }
+    }
     if (command.action === 'delete_task') {
       await Task.deleteOne({ _id: found.value._id, userId })
       return { message: 'Your task has been deleted.', data: { task: publicDoc(found.value) } }
     }
-    const fields = command.action === 'complete_task' ? { status: 'Completed' } : { ...(command.description !== null && { description: command.description }), ...(command.dueDateTime !== null && { dueDateTime: new Date(command.dueDateTime) }), ...(command.priority && { priority: command.priority }), ...(command.status && { status: command.status }) }
+    const fields = command.action === 'complete_task' ? { status: 'Completed' } : { ...(command.newTitle && { title: command.newTitle }), ...(command.description !== null && command.description !== undefined && { description: command.description }), ...(command.dueDateTime !== null && command.dueDateTime !== undefined && { dueDateTime: new Date(command.dueDateTime) }), ...(command.priority && { priority: command.priority }), ...(command.status && { status: command.status }) }
     const task = await Task.findOneAndUpdate({ _id: found.value._id, userId }, fields, { returnDocument: 'after', runValidators: true })
     return { message: command.action === 'complete_task' ? 'Your task has been completed.' : 'Your task has been updated.', data: { task: publicDoc(task) } }
   }
   if (command.action === 'create_todo_list') {
     const list = await TodoList.create({ userId, name: command.listName })
     return { message: 'Your To-Do list has been created.', data: { list: publicDoc(list) } }
+  }
+  if (command.action === 'list_todo_lists') {
+    const lists = await TodoList.find(userQuery).sort({ createdAt: -1 })
+    const itemCounts = await TodoItem.aggregate([
+      { $match: { userId, listId: { $in: lists.map((list) => list._id) } } },
+      { $group: { _id: '$listId', total: { $sum: 1 }, completed: { $sum: { $cond: ['$isCompleted', 1, 0] } } } },
+    ])
+    const countsByList = new Map(itemCounts.map((counts) => [String(counts._id), counts]))
+    const withProgress = lists.map((list) => {
+      const counts = countsByList.get(String(list._id))
+      return { ...publicDoc(list), progress: counts ? { total: counts.total, completed: counts.completed } : { total: 0, completed: 0 } }
+    })
+    return { message: withProgress.length ? `You have ${withProgress.length} To-Do list${withProgress.length === 1 ? '' : 's'}.` : 'You have no To-Do lists yet.', data: { lists: withProgress } }
   }
   const listResult = await findOneOrClarify(TodoList, { ...userQuery, name: new RegExp(`^${escapeRegex(command.listName)}$`, 'i') }, 'To-Do list')
   if (listResult.clarification) return listResult
@@ -126,7 +152,7 @@ const executeCommand = async (command, userId, confirmed = false) => {
     return { message: `I found ${items.length} item${items.length === 1 ? '' : 's'} in ${list.name}.`, data: { list: publicDoc(list), items: items.map(publicDoc) } }
   }
   if (command.action === 'rename_todo_list') {
-    const renamed = await TodoList.findOneAndUpdate({ _id: list._id, userId }, { name: command.title || command.listName }, { returnDocument: 'after', runValidators: true })
+    const renamed = await TodoList.findOneAndUpdate({ _id: list._id, userId }, { name: command.newTitle || command.title }, { returnDocument: 'after', runValidators: true })
     return { message: 'Your To-Do list has been renamed.', data: { list: publicDoc(renamed) } }
   }
   if (command.action === 'add_todo_item') {
@@ -140,20 +166,64 @@ const executeCommand = async (command, userId, confirmed = false) => {
     await TodoItem.deleteOne({ _id: itemResult.value._id, userId, listId: list._id })
     return { message: 'Your To-Do item has been deleted.', data: { item: publicDoc(itemResult.value) } }
   }
-  const item = await TodoItem.findOneAndUpdate({ _id: itemResult.value._id, userId, listId: list._id }, command.action === 'complete_todo_item' ? { isCompleted: true } : { title: command.title }, { returnDocument: 'after', runValidators: true })
+  const item = await TodoItem.findOneAndUpdate({ _id: itemResult.value._id, userId, listId: list._id }, command.action === 'complete_todo_item' ? { isCompleted: true } : { title: command.newTitle }, { returnDocument: 'after', runValidators: true })
   return { message: command.action === 'complete_todo_item' ? 'Your To-Do item has been completed.' : 'Your To-Do item has been updated.', data: { item: publicDoc(item) } }
 }
 
 const interpretTranscript = (transcript, timeZone) => providerParse(transcript, timeZone)
 
-const executeOnce = async (command, userId, confirmed, commandId) => {
-  if (!commandId) return executeCommand(command, userId, confirmed)
-  const existing = await VoiceCommand.findOne({ userId, commandId })
-  if (existing) return existing.result
-  const result = await executeCommand(command, userId, confirmed)
-  if (result.requiresConfirmation || result.clarification) return result
-  try { await VoiceCommand.create({ userId, commandId, action: command.action, result }) } catch (error) { if (error.code === 11000) return (await VoiceCommand.findOne({ userId, commandId }))?.result || result; throw error }
-  return result
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const waitForCommandResult = async (userId, commandId, timeoutMs = 15000) => {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const existing = await VoiceCommand.findOne({ userId, commandId })
+    if (!existing) return null
+    if (existing.status === 'completed' || existing.result) return existing.result
+    if (existing.status === 'failed') return null
+    await sleep(50)
+  }
+  throw createError('This command is still being processed. Try again shortly.', 409)
+}
+
+const executeOnce = async (command, userId, confirmed, commandId, timeZone) => {
+  if (!commandId) return executeCommand(command, userId, confirmed, timeZone)
+
+  let reservation
+  try {
+    reservation = await VoiceCommand.create({ userId, commandId, action: command.action, status: 'processing' })
+  } catch (error) {
+    if (error.code !== 11000) throw error
+    let existingResult = null
+    try {
+      existingResult = await waitForCommandResult(userId, commandId)
+    } catch (waitError) {
+      if (waitError.statusCode !== 409) throw waitError
+    }
+    if (existingResult) return existingResult
+    const staleBefore = new Date(Date.now() - 60 * 1000)
+    reservation = await VoiceCommand.findOneAndUpdate(
+      { userId, commandId, $or: [{ status: 'failed' }, { status: 'processing', updatedAt: { $lt: staleBefore } }] },
+      { $set: { action: command.action, status: 'processing', result: null, error: null } },
+      { new: true },
+    )
+    if (!reservation) throw createError('This command is still being processed. Try again shortly.', 409)
+  }
+
+  try {
+    const result = await executeCommand(command, userId, confirmed, timeZone)
+    if (result.requiresConfirmation || result.clarification) {
+      await VoiceCommand.deleteOne({ _id: reservation._id })
+      return result
+    }
+    reservation.status = 'completed'
+    reservation.result = result
+    await reservation.save()
+    return result
+  } catch (error) {
+    await VoiceCommand.updateOne({ _id: reservation._id }, { $set: { status: 'failed', error: String(error.message || 'Command failed.').slice(0, 500) } })
+    throw error
+  }
 }
 
 module.exports = { executeOnce, interpretTranscript, ruleParse }

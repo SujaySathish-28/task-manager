@@ -51,9 +51,10 @@ const updateTodoList = async (req, res, next) => {
 const deleteTodoList = async (req, res, next) => {
   try {
     validateId(req.params.id, 'list')
-    const list = await TodoList.findOneAndDelete({ _id: req.params.id, userId: req.user._id })
+    const list = await TodoList.findOne({ _id: req.params.id, userId: req.user._id })
     if (!list) return next(createError('To-Do list not found.', 404))
     await TodoItem.deleteMany({ listId: list._id, userId: req.user._id })
+    await TodoList.deleteOne({ _id: list._id, userId: req.user._id })
     sendSuccess(res, 200, { list: publicDocument(list) }, 'To-Do list deleted.')
   } catch (error) { next(error) }
 }

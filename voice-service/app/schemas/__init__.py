@@ -1,5 +1,25 @@
 """Pydantic request/response models."""
 
-from .voice import AllowedIntent, TaskPayload, TranscriptionResponse, VoiceCommandRequest, VoiceCommandResult
+from .voice import (
+    ACTION_TARGETS,
+    AIIntent,
+    AllowedAction,
+    AllowedTarget,
+    IntentCommand,
+    SpeechRequest,
+    TaskPayload,
+    TranscriptionResponse,
+    VoiceCommandRequest,
+)
 
-__all__ = ["AllowedIntent", "TaskPayload", "TranscriptionResponse", "VoiceCommandRequest", "VoiceCommandResult"]
+__all__ = [
+    "ACTION_TARGETS",
+    "AIIntent",
+    "AllowedAction",
+    "AllowedTarget",
+    "IntentCommand",
+    "SpeechRequest",
+    "TaskPayload",
+    "TranscriptionResponse",
+    "VoiceCommandRequest",
+]

@@ -15,13 +15,16 @@ import asyncio
 import logging
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 from fastapi import HTTPException, UploadFile
 from starlette.concurrency import run_in_threadpool
 
 from ..config import settings
+from .elevenlabs_client import get_client as get_elevenlabs_client
 from .languages import SUPPORTED_LANGUAGES, language_name, normalize_language
 
 logger = logging.getLogger(__name__)
@@ -76,6 +79,7 @@ class TranscriptionResult:
     language_probability: float | None = None
     duration: float | None = None
     duration_after_vad: float | None = None
+    provider: str = "local"
 
 
 def parse_media_type(content_type: str | None) -> str:
@@ -167,6 +171,69 @@ def _transcribe_with_model(model, path: str, forced_language: str | None):
     return text, info
 
 
+async def _transcribe_with_elevenlabs(
+    content: bytes,
+    suffix: str,
+    media_type: str,
+    forced_language: str | None,
+) -> TranscriptionResult:
+    """Transcribe with ElevenLabs Scribe v2, optimised for short voice commands."""
+    if not settings.elevenlabs_configured:
+        raise HTTPException(status_code=503, detail="ElevenLabs is not configured.")
+
+    data = {
+        "model_id": settings.elevenlabs_stt_model,
+        "tag_audio_events": "false",
+    }
+    if forced_language:
+        data["language_code"] = forced_language
+    filename = f"audio{suffix or '.webm'}"
+    files = {"file": (filename, content, media_type or "application/octet-stream")}
+
+    started = time.perf_counter()
+    try:
+        response = await get_elevenlabs_client().post(
+            "/v1/speech-to-text",
+            data=data,
+            files=files,
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="ElevenLabs transcription timed out.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="ElevenLabs transcription failed.") from exc
+
+    if response.status_code >= 400:
+        logger.warning("ElevenLabs STT returned HTTP %s", response.status_code)
+        raise HTTPException(status_code=502, detail="ElevenLabs transcription failed.")
+
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="ElevenLabs returned an invalid response.") from exc
+
+    transcript = str(payload.get("text") or "").strip()
+    if not transcript:
+        raise HTTPException(status_code=422, detail="No speech was detected.")
+
+    detected = normalize_language(payload.get("language_code") or forced_language)
+    probability = payload.get("language_probability")
+    duration = payload.get("audio_duration_secs")
+    logger.info(
+        "ElevenLabs transcribed %.1fs of audio in %.0f ms; language=%s",
+        duration or 0.0,
+        (time.perf_counter() - started) * 1000,
+        detected or "unknown",
+    )
+    return TranscriptionResult(
+        text=transcript,
+        language=detected,
+        language_name=language_name(detected),
+        language_probability=float(probability) if probability is not None else None,
+        duration=float(duration) if duration is not None else None,
+        provider="elevenlabs",
+    )
+
+
 def _write_temporary(content: bytes, suffix: str) -> str:
     """Write the upload to a uniquely named temp file and return its path."""
     temporary = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
@@ -200,107 +267,56 @@ async def _read_audio(upload: UploadFile) -> bytes:
     return content
 
 
-async def transcribe_audio(upload: UploadFile, language: str | None = None) -> TranscriptionResult:
-    """Transcribe an uploaded audio file and detect the spoken language."""
-    content = await _read_audio(upload)
-    suffix = Path(upload.filename or "").suffix.lower() or ".webm"
-    forced_language = resolve_language(language)
-
+async def _transcribe_local(content: bytes, suffix: str, forced_language: str | None) -> TranscriptionResult:
+    """Local faster-whisper fallback."""
     try:
         temporary_path = _write_temporary(content, suffix)
     except OSError as exc:
         raise HTTPException(status_code=500, detail="Could not store the uploaded audio.") from exc
 
+    started = time.perf_counter()
+    try:
+        # If tests monkeypatched `_get_model` to return a prebuilt fake model,
+        # use it directly (and do not go through the real loading path).
         try:
-            # If tests monkeypatched `_get_model` to return a prebuilt fake model,
-            # use it directly (and do not go through the real loading path).
-            try:
-                maybe_model = _get_model()
-            except HTTPException:
-                raise
-            except Exception as exc:
-                logger.exception("Speech model could not be loaded: %s", type(exc).__name__)
-                raise HTTPException(status_code=503, detail="The speech model could not be loaded or downloaded.") from exc
-
-            # Detect fake/test model: it has a `transcribe` method that is
-            # synchronous and we can call directly; faster-whisper's transcribe
-            # is also callable but we want to preserve the fake's behavior.
-            is_fake = hasattr(maybe_model, "transcribe") and not isinstance(maybe_model, object) is False and type(maybe_model).__module__ != "faster_whisper"
-
-            # Heuristic: if it's the real WhisperModel from faster_whisper,
-            # load via threadpool; if it's a test fake (from tests module or
-            # custom class), use it as-is.
-            from faster_whisper import WhisperModel
-
-            if isinstance(maybe_model, WhisperModel):
-                model = await run_in_threadpool(_load_model)
-                try:
-                    transcript, info = await asyncio.wait_for(
-                        run_in_threadpool(_transcribe_with_model, model, temporary_path, forced_language),
-                        timeout=settings.transcription_timeout_seconds,
-                    )
-                except asyncio.TimeoutError as exc:
-                    logger.warning("Speech transcription exceeded %.1fs", settings.transcription_timeout_seconds)
-                    raise HTTPException(status_code=504, detail="Speech transcription timed out.") from exc
-            else:
-                # Assume test fake: call its sync transcribe in threadpool.
-                try:
-                    segments_iter, info = await run_in_threadpool(
-                        maybe_model.transcribe,
-                        temporary_path,
-                        language=forced_language,
-                        beam_size=settings.whisper_beam_size,
-                        vad_filter=settings.whisper_vad_filter,
-                    )
-                except TypeError:
-                    try:
-                        segments_iter, info = await run_in_threadpool(
-                            maybe_model.transcribe,
-                            temporary_path,
-                            forced_language,
-                            settings.whisper_beam_size,
-                            settings.whisper_vad_filter,
-                        )
-                    except TypeError:
-                        segments_iter, info = await run_in_threadpool(
-                            maybe_model.transcribe,
-                            temporary_path,
-                            language=forced_language,
-                        )
-                # Materialize iterator if returned as iterator
-                if hasattr(segments_iter, "__iter__") and not isinstance(segments_iter, list):
-                    segments_list = list(segments_iter)
-                else:
-                    segments_list = segments_iter
-                transcript = " ".join((getattr(s, "text", "") or "").strip() for s in segments_list).strip()
-
-            if not transcript:
-                raise HTTPException(status_code=422, detail="No speech was detected.")
-
-            detected = normalize_language(getattr(info, "language", None))
-            probability = getattr(info, "language_probability", None)
-            logger.info(
-                "Transcribed %.1fs of audio; detected language=%s (p=%s)",
-                getattr(info, "duration", 0.0) or 0.0,
-                detected or "unknown",
-                probability,
-            )
-            return TranscriptionResult(
-                text=transcript,
-                language=detected,
-                language_name=language_name(detected),
-                language_probability=probability,
-                duration=getattr(info, "duration", None),
-                duration_after_vad=getattr(info, "duration_after_vad", None),
-            )
+            model = _get_model()
         except HTTPException:
             raise
         except Exception as exc:
-            if _looks_like_decode_error(exc):
-                logger.warning("Audio could not be decoded: %s", type(exc).__name__)
-                raise HTTPException(status_code=422, detail="The uploaded audio could not be decoded.") from exc
-            logger.exception("Speech transcription failed: %s", type(exc).__name__)
-            raise HTTPException(status_code=502, detail="Speech transcription failed.") from exc
+            logger.exception("Speech model could not be loaded: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="The speech model could not be loaded or downloaded.") from exc
+
+        try:
+            transcript, info = await asyncio.wait_for(
+                run_in_threadpool(_transcribe_with_model, model, temporary_path, forced_language),
+                timeout=settings.transcription_timeout_seconds,
+            )
+        except asyncio.TimeoutError as exc:
+            logger.warning("Speech transcription exceeded %.1fs", settings.transcription_timeout_seconds)
+            raise HTTPException(status_code=504, detail="Speech transcription timed out.") from exc
+
+        if not transcript:
+            raise HTTPException(status_code=422, detail="No speech was detected.")
+
+        detected = normalize_language(getattr(info, "language", None))
+        probability = getattr(info, "language_probability", None)
+        logger.info(
+            "Local transcription completed in %.0f ms; language=%s (p=%s)",
+            (time.perf_counter() - started) * 1000,
+            detected or "unknown",
+            probability,
+        )
+        return TranscriptionResult(
+            text=transcript,
+            language=detected,
+            language_name=language_name(detected),
+            language_probability=probability,
+            duration=getattr(info, "duration", None),
+            duration_after_vad=getattr(info, "duration_after_vad", None),
+            provider="local",
+        )
+    except HTTPException:
+        raise
     except Exception as exc:
         if _looks_like_decode_error(exc):
             logger.warning("Audio could not be decoded: %s", type(exc).__name__)
@@ -309,3 +325,21 @@ async def transcribe_audio(upload: UploadFile, language: str | None = None) -> T
         raise HTTPException(status_code=502, detail="Speech transcription failed.") from exc
     finally:
         Path(temporary_path).unlink(missing_ok=True)
+
+
+async def transcribe_audio(upload: UploadFile, language: str | None = None) -> TranscriptionResult:
+    """Transcribe an uploaded audio file with ElevenLabs, falling back locally."""
+    suffix = Path(upload.filename or "").suffix.lower() or ".webm"
+    media_type = parse_media_type(upload.content_type)
+    content = await _read_audio(upload)
+    forced_language = resolve_language(language)
+
+    if settings.stt_provider.strip().lower() == "elevenlabs" and settings.elevenlabs_configured:
+        try:
+            return await _transcribe_with_elevenlabs(content, suffix, media_type, forced_language)
+        except HTTPException as exc:
+            logger.warning("ElevenLabs STT unavailable (%s); falling back to local Whisper", exc.status_code)
+        except Exception as exc:  # noqa: BLE001 - local model keeps voice usable
+            logger.warning("ElevenLabs STT failed (%s); falling back to local Whisper", type(exc).__name__)
+
+    return await _transcribe_local(content, suffix, forced_language)

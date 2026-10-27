@@ -1,6 +1,6 @@
 const Task = require('../models/Task')
 const { sendSuccess, createError } = require('../utilities/response')
-const { parseDateFilter, priorities, statuses, validateTaskFields, validateTaskId } = require('../utilities/taskValidation')
+const { escapeRegex, parseDateFilter, priorities, statuses, validateDateRange, validateTaskFields, validateTaskId } = require('../utilities/taskValidation')
 
 const publicTask = (task) => task.toObject ? task.toObject() : task
 
@@ -12,9 +12,13 @@ const listTasks = async (req, res, next) => {
     const query = { userId: req.user._id }
     if (status) query.status = status
     if (priority) query.priority = priority
-    if (search) query.$or = [{ title: { $regex: String(search).trim(), $options: 'i' } }, { description: { $regex: String(search).trim(), $options: 'i' } }]
-    const from = parseDateFilter(dateFrom, 'dateFrom')
-    const to = parseDateFilter(dateTo, 'dateTo')
+    if (search) {
+      const pattern = new RegExp(escapeRegex(String(search).trim()), 'i')
+      query.$or = [{ title: pattern }, { description: pattern }]
+    }
+    const from = parseDateFilter(dateFrom, 'dateFrom', req.query.timezone)
+    const to = parseDateFilter(dateTo, 'dateTo', req.query.timezone)
+    validateDateRange(from, to)
     if (from || to) query.dueDateTime = { ...(from && { $gte: from }), ...(to && { $lte: to }) }
     const page = Math.max(Number.parseInt(req.query.page, 10) || 1, 1)
     const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 20, 1), 100)

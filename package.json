@@ -1,1 +1,22 @@
-{}
+{
+  "name": "taskflow",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Taskflow - a full-stack MERN task manager with a multilingual voice assistant",
+  "license": "ISC",
+  "scripts": {
+    "install:all": "npm install --prefix server && npm install --prefix client",
+    "dev:server": "npm run dev --prefix server",
+    "dev:client": "npm run dev --prefix client",
+    "dev:voice": "cd voice-service && .venv\\Scripts\\python.exe -m uvicorn app.main:app --reload --port 8001",
+    "lint": "npm run lint --prefix client",
+    "build": "npm run build --prefix client",
+    "test": "npm run test:server && npm run test:client && npm run test:voice",
+    "test:server": "npm test --prefix server",
+    "test:server:unit": "npm run test:unit --prefix server",
+    "test:server:integration": "npm run test:integration --prefix server",
+    "test:client": "npm test --prefix client",
+    "test:voice": "cd voice-service && .venv\\Scripts\\python.exe -m pytest -q",
+    "verify": "npm run lint && npm run test && npm run build"
+  }
+}

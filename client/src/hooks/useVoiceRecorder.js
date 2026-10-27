@@ -10,7 +10,7 @@ export function useVoiceRecorder({ onRecordingComplete } = {}) {
   const streamRef = useRef(null)
   const chunksRef = useRef([])
   const callbackRef = useRef(onRecordingComplete)
-  const [supported, setSupported] = useState(typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder))
+  const [supported] = useState(typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder))
   const [recording, setRecording] = useState(false)
   const [permission, setPermission] = useState('not-requested')
   const [error, setError] = useState('')

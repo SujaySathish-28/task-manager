@@ -8,7 +8,8 @@ const errorMessage = (error) => error.response?.data?.error?.message || 'The To-
 
 function TodoLists() {
   const [lists, setLists] = useState([]); const [showForm, setShowForm] = useState(false); const [renaming, setRenaming] = useState(null); const [loading, setLoading] = useState(true); const [saving, setSaving] = useState(false); const [error, setError] = useState(''); const [notice, setNotice] = useState('')
-  const load = async () => { setLoading(true); try { const response = await listTodoLists(); setLists(response.data.data.lists) } catch (requestError) { setError(errorMessage(requestError)) } finally { setLoading(false) } }
+  const load = async () => { try { const response = await listTodoLists(); setLists(response.data.data.lists); setError('') } catch (requestError) { setError(errorMessage(requestError)) } finally { setLoading(false) } }
+  // oxlint-disable-next-line react/set-state-in-effect -- fetching from the API is an external-system sync; state is only set after the await settles.
   useEffect(() => { load() }, [])
   const save = async ({ title }) => { setSaving(true); setError(''); try { const response = renaming ? await updateTodoList(renaming._id, { name: title }) : await createTodoList({ name: title }); if (renaming) { const detail = await listTodoLists(); setLists(detail.data.data.lists) } else setLists((current) => [response.data.data.list, ...current]); setNotice(response.data.message); setRenaming(null); setShowForm(false) } catch (requestError) { setError(errorMessage(requestError)) } finally { setSaving(false) } }
   const remove = async (list) => { if (!window.confirm(`Delete “${list.name}” and all its items? This cannot be undone.`)) return; try { const response = await deleteTodoList(list._id); setLists((current) => current.filter((item) => item._id !== response.data.data.list._id)); setNotice(response.data.message) } catch (requestError) { setError(errorMessage(requestError)) } }

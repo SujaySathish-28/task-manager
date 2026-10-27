@@ -1,3 +1,3 @@
 import api from './api'
 
-export const getDashboardSummary = () => api.get('/dashboard')
+export const getDashboardSummary = (timezone) => api.get('/dashboard', { params: timezone ? { timezone } : {} })

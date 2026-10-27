@@ -15,5 +15,5 @@ import Settings from './pages/Settings'
 function App() {
   return <AuthProvider><BrowserRouter><Routes><Route path="/login" element={<Login />} /><Route path="/signup" element={<Signup />} /><Route element={<ProtectedRoute />}><Route element={<AppLayout />}><Route path="/" element={<Dashboard />} /><Route path="/tasks" element={<Tasks />} /><Route path="/todo-lists" element={<TodoLists />} /><Route path="/todo-lists/:id" element={<TodoListDetails />} /><Route path="/voice-assistant" element={<VoiceAssistant />} /><Route path="/settings" element={<Settings />} /><Route path="*" element={<NotFound />} /></Route></Route></Routes></BrowserRouter></AuthProvider>
 }
-
 export default App
+

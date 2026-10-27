@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import ErrorMessage from '../components/ErrorMessage'
 import TodoForm from '../components/TodoForm'
@@ -9,8 +9,9 @@ const errorMessage = (error) => error.response?.data?.error?.message || 'The To-
 
 function TodoListDetails() {
   const { id } = useParams(); const requestVersion = useRef(0); const [data, setData] = useState(null); const [loading, setLoading] = useState(true); const [saving, setSaving] = useState(false); const [editing, setEditing] = useState(null); const [error, setError] = useState(''); const [notice, setNotice] = useState('')
-  const load = async () => { const version = ++requestVersion.current; try { const response = await getTodoList(id); if (version === requestVersion.current) setData(response.data.data) } catch (requestError) { if (version === requestVersion.current) setError(errorMessage(requestError)) } finally { if (version === requestVersion.current) setLoading(false) } }
-  useEffect(() => { load() }, [id])
+  const load = useCallback(async () => { const version = ++requestVersion.current; try { const response = await getTodoList(id); if (version === requestVersion.current) { setData(response.data.data); setError('') } } catch (requestError) { if (version === requestVersion.current) setError(errorMessage(requestError)) } finally { if (version === requestVersion.current) setLoading(false) } }, [id])
+  // oxlint-disable-next-line react/set-state-in-effect -- fetching from the API is an external-system sync; state is only set after the await settles.
+  useEffect(() => { load() }, [load])
   const refresh = async (message) => { const version = ++requestVersion.current; const response = await getTodoList(id); if (version === requestVersion.current) { setData(response.data.data); setNotice(message) } }
   const saveItem = async ({ title }) => { setSaving(true); setError(''); try { const response = editing ? await updateTodoItem(id, editing._id, { title }) : await createTodoItem(id, { title }); await refresh(response.data.message); setEditing(null) } catch (requestError) { setError(errorMessage(requestError)) } finally { setSaving(false) } }
   const toggle = async (item) => { setSaving(true); setError(''); try { const response = await updateTodoItem(id, item._id, { isCompleted: !item.isCompleted }); await refresh(response.data.message) } catch (requestError) { setError(errorMessage(requestError)) } finally { setSaving(false) } }

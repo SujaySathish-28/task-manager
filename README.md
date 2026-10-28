@@ -1,6 +1,6 @@
 # Taskflow
 
-A full-stack MERN Task Manager with cookie-based authentication, independent scheduled tasks and To-Do Lists, a real-data dashboard, and server-validated voice commands with browser speech recognition.
+A full-stack MERN Task Manager with cookie-based authentication, independent scheduled tasks and To-Do Lists, a real-data dashboard, and a general AI voice assistant powered by ElevenLabs speech with an OpenAI-compatible LLM.
 
 ## Structure
 
@@ -86,18 +86,22 @@ python -m uvicorn app.main:app --reload --port 8001
 
 Check `http://localhost:8001/health` or the proxied `http://localhost:5173/voice-service/health`. On macOS/Linux, activate with `source .venv/bin/activate`. The FastAPI service must not receive MongoDB credentials or modify application data directly. If port 8001 is also busy, change the port in both the run command and the Vite proxy target.
 
-The React assistant listens continuously using the browser Web Speech API, displays interim text live, and sends each finalized phrase to FastAPI. FastAPI tries the configured OpenAI-compatible intent provider, then its rule parser fallback; it returns an action preview, and only a user-confirmed action is forwarded to authenticated Express. The optional `/voice/transcribe` endpoint accepts MediaRecorder audio and uses the cached CPU faster-whisper model. The main live interaction uses browser recognition for lower latency; recorded audio is the Python transcription fallback.
+The React assistant is a general chat page. Type a message or record a clip; audio is transcribed by ElevenLabs and the turn is sent to FastAPI's `/voice/chat` endpoint. The backend sends the conversation to a configured OpenAI-compatible LLM (Groq by default) with an allowlisted set of task and To-Do tools. Task changes are executed through the authenticated Express API, and destructive actions (deleting a task, list, or item) return a one-time confirmation token instead of running immediately. Replies are spoken with ElevenLabs text-to-speech, falling back to the browser voice when ElevenLabs is unavailable or muted.
 
-To enable broad multilingual interpretation, set these in `voice-service/.env`:
+To enable the assistant, set these in `voice-service/.env`:
 
 ```env
-LLM_PROVIDER=openai-compatible
-LLM_API_URL=https://api.openai.com/v1/chat/completions
-LLM_MODEL=gpt-4o-mini
-LLM_API_KEY=<your-provider-key>
+LLM_PROVIDER=groq
+LLM_API_URL=https://api.groq.com/openai/v1/chat/completions
+LLM_MODEL=openai/gpt-oss-120b
+LLM_API_KEY=<your-groq-key>
+STT_PROVIDER=elevenlabs
+TTS_PROVIDER=elevenlabs
+ELEVENLABS_API_KEY=<your-elevenlabs-key>
+ELEVENLABS_VOICE_ID=JBFqnCBsd6RMkjVDRZzb
 ```
 
-The key stays in Python and never enters the frontend bundle. Without these settings, the assistant reports that it is using the finite rule-based fallback; it does not claim to understand arbitrary natural language. Never send provider keys through chat or commit them.
+The keys stay in Python and never enter the frontend bundle. Without `LLM_API_KEY` the page reports that the AI provider is not configured and `/voice/chat` returns HTTP 503; there is no rule-based fallback for general conversation. Never send provider keys through chat or commit them.
 
 ## Deployment configuration
 
@@ -187,7 +191,7 @@ Authenticated application routes are rendered inside the shared responsive layou
 /tasks             Scheduled task management
 /todo-lists        To-Do list overview
 /todo-lists/:id    Independent checklist items
-/voice-assistant   Live speech, transcription, previews, and confirmed voice actions
+/voice-assistant   AI assistant chat with voice input, confirmations, and spoken replies
 /settings          Authenticated profile settings
 ```
 
@@ -205,22 +209,23 @@ DELETE /api/tasks/:id
 
 Task writes require the authenticated session and CSRF header. Every query includes the authenticated `userId`; IDs, enums, dates, title length, and request bodies are validated server-side.
 
-## Voice assistant
+## AI assistant
 
-The protected `/voice-assistant` route uses the browser Web Speech API when available. Recognition starts only after the microphone button is pressed, runs continuously with interim transcript updates, and submits each finalized phrase as a conversation turn. The assistant pauses listening while interpreting/speaking and resumes after a clarification or completed operation; a pending action waits for explicit user confirmation. The page handles permission, unsupported-browser, silence, network, and startup timeout errors. The SpeechSynthesis API reads conversational responses and verified operation results. A MediaRecorder-to-Whisper clip mode is also available as a Python transcription fallback.
-
-The voice page sends finalized transcripts to FastAPI `POST /voice/command`; recorded audio can use `POST /voice/transcribe`. The first command response is preview-only. A second request must submit the validated command with `confirmed: true`; Express remains responsible for session validation, ownership, and database changes. Destructive actions always require explicit confirmation. Raw speech never directly modifies data, and audio is written only to a temporary file and removed after transcription.
+The protected `/voice-assistant` route is a conversational chat page. Typed messages go through the same assistant turn as voice. The page keeps short conversation history, shows the detected transcript, auto-speaks replies (with mute and stop controls), offers suggestion prompts, and renders a confirmation card before any destructive change runs. **Start conversation** requests the microphone once and then stays hands-free: continuous voice activity detection keeps a 400 ms pre-roll, automatically sends the turn after 800 ms of silence, speaks the reply, and keeps listening. Speaking while the assistant is talking stops playback and starts a new turn, so there is no record or send button to press. The loop pauses while a confirmation is pending and resumes after it is confirmed or cancelled; **Stop conversation** and muting end it immediately. Headphones are recommended so speaker echo does not trigger an interruption.
 
 ```http
-POST /voice/command
-POST /voice/transcribe (multipart file upload)
+POST /voice/chat          JSON { transcript, history, timezone, language } or multipart file
+POST /voice/chat/confirm  JSON { id }
+POST /voice/transcribe    Multipart audio-only transcription
+POST /voice/speak         ElevenLabs text-to-speech
+POST /voice/command       Legacy command-preview endpoint kept for compatibility
 ```
 
-The service supports rule-based fallback when no provider is configured. Provider JSON is validated against the allowed action schema, provider calls have a timeout, requests are rate-limited, command IDs prevent duplicate retries, and missing timezone/date information produces clarification rather than a silent guess. Provider-generated actions are not trusted for user identity or object ownership.
+The assistant exposes only allowlisted tools for tasks (`list`, `create`, `update`, `complete`, `delete`) and To-Do lists/items (`list`, `create`, `rename`, `delete`, `add item`, `update item`, `complete item`, `delete item`). The model supplies human titles and list names, never database IDs; FastAPI resolves them through the session-authenticated Express API. Delete operations create a pending confirmation that expires after five minutes and can be used once. Provider calls have a timeout and retry policy, and the reply is trimmed for speech. Requests are rate-limited by Express and FastAPI, and the browser never receives a provider key.
 
 ### Microphone troubleshooting
 
-Microphone permission belongs to the exact browser origin. Use one origin consistently, preferably `http://localhost:5173`, and do not switch between it and `http://127.0.0.1:5173` without granting permission separately. When the browser shows a native permission prompt, choose **Allow** or **Block**; the page cannot dismiss that native prompt with JavaScript. If the prompt is hidden, close it or use the address-bar site settings to set **Microphone: Allow**, then reload the voice page. The voice panel times out unresolved requests and always provides a manual command input fallback, which still uses the authenticated `/api/voice/command` flow.
+Microphone permission belongs to the exact browser origin. Use one origin consistently, preferably `http://localhost:5173`, and do not switch between it and `http://127.0.0.1:5173` without granting permission separately. When the browser shows a native permission prompt, choose **Allow** or **Block**; the page cannot dismiss that native prompt with JavaScript. If the prompt is hidden, close it or use the address-bar site settings to set **Microphone: Allow**, then reload the voice page.
 
 ## Automated testing
 
@@ -238,7 +243,7 @@ npm run build
 
 The integration suite covers authentication, password hashing, protected routes, dashboard access, task CRUD, To-Do CRUD and ownership, cascade deletion, voice preview/execution, and invalid voice actions. Do not point `TEST_MONGODB_URI` at production.
 
-FastAPI provider settings are `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL`, and `LLM_MODEL` in `voice-service/.env`. The browser never receives the key. With no provider configured, Python and Express use their finite deterministic fallback parsers; broad paraphrased English requires a configured provider. FastAPI can return conversational (non-tool) responses, but only allowlisted task/To-Do actions are sent to Express. Provider output is validated against the Python and Express schemas, and all execution is scoped through the authenticated Express session.
+FastAPI assistant settings are `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL`, `LLM_MODEL`, `ASSISTANT_HISTORY_LIMIT`, `ASSISTANT_TOOL_ROUNDS`, `ASSISTANT_REPLY_MAX_CHARS`, and `ASSISTANT_PENDING_TTL_SECONDS` in `voice-service/.env`. The browser never receives the key. With no provider configured, the general assistant reports that it is unconfigured; the legacy `/voice/command` route still uses its finite deterministic parser. The assistant can return conversational replies, but only allowlisted task/To-Do tools are sent to Express. Provider output is validated against the Python schemas, and all execution is scoped through the authenticated Express session.
 
 ## Foundation checklist
 
@@ -261,6 +266,10 @@ FastAPI provider settings are `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL`, and 
 - [ ] Empty-list progress is `0/0` and has a useful empty state.
 - [ ] Invalid IDs return HTTP 400 and cross-user access returns HTTP 404.
 - [ ] Deleting a list removes its items without changing scheduled tasks.
+- [ ] `voice-service/.env` contains `LLM_API_KEY` and `ELEVENLABS_API_KEY` for the general assistant.
+- [ ] `Start conversation` begins a hands-free loop and requires no per-message record/send clicks.
+- [ ] Speaking while the assistant is replying interrupts playback and starts a new turn.
+- [ ] Deleting a task, list, or item from the assistant shows a confirmation card before it runs.
 
 ## Security controls
 
@@ -274,6 +283,7 @@ FastAPI provider settings are `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL`, and 
 
 ## Known limitations
 
-- Browser speech recognition and speech synthesis vary by browser and usually work best in Chromium browsers over HTTPS.
-- The rule parser intentionally supports a finite command grammar; connect and test a configured provider for broader language understanding.
-- The voice assistant depends on browser speech recognition for live conversation; recorded audio falls back to Python Whisper and is slower on CPU-only laptops.
+- ElevenLabs speech-to-text and text-to-speech require valid API keys and network access; without them the assistant page shows a configuration warning.
+- The legacy rule parser intentionally supports a finite command grammar and is only used by `/voice/command`; the chat page requires an LLM provider.
+- Recorded audio is transcribed remotely by ElevenLabs, so voice turns depend on provider latency. Typed messages use the same assistant flow without audio.
+- Hands-free mode uses browser-side voice activity detection rather than a full-duplex streaming provider. Each turn starts after 800 ms of silence, and speaker echo can occasionally interrupt playback; headphones give the most reliable experience.

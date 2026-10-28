@@ -13,6 +13,7 @@ def test_health_returns_ok():
         "status": "ok",
         "service": "taskflow-voice-service",
         "aiConfigured": False,
+        "assistantConfigured": False,
         "llmProvider": None,
         "sttConfigured": True,
         "sttProvider": "local",

@@ -127,3 +127,35 @@ async def update_task(request: Request, task_id: str, body: dict[str, Any]) -> d
 
 async def delete_task(request: Request, task_id: str) -> dict[str, Any]:
     return await _request("DELETE", f"/tasks/{task_id}", request=request)
+
+
+async def list_todo_lists(request: Request) -> dict[str, Any]:
+    return await _request("GET", "/todo-lists", request=request)
+
+
+async def create_todo_list(request: Request, body: dict[str, Any]) -> dict[str, Any]:
+    return await _request("POST", "/todo-lists", request=request, json=body)
+
+
+async def get_todo_list(request: Request, list_id: str) -> dict[str, Any]:
+    return await _request("GET", f"/todo-lists/{list_id}", request=request)
+
+
+async def update_todo_list(request: Request, list_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    return await _request("PATCH", f"/todo-lists/{list_id}", request=request, json=body)
+
+
+async def delete_todo_list(request: Request, list_id: str) -> dict[str, Any]:
+    return await _request("DELETE", f"/todo-lists/{list_id}", request=request)
+
+
+async def create_todo_item(request: Request, list_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    return await _request("POST", f"/todo-lists/{list_id}/items", request=request, json=body)
+
+
+async def update_todo_item(request: Request, list_id: str, item_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    return await _request("PATCH", f"/todo-lists/{list_id}/items/{item_id}", request=request, json=body)
+
+
+async def delete_todo_item(request: Request, list_id: str, item_id: str) -> dict[str, Any]:
+    return await _request("DELETE", f"/todo-lists/{list_id}/items/{item_id}", request=request)

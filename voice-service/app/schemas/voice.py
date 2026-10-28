@@ -81,6 +81,30 @@ class VoiceCommandRequest(BaseModel):
     context: list[dict[str, str]] = Field(default_factory=list, max_length=12)
 
 
+class ChatTurn(BaseModel):
+    """One prior turn in the general assistant conversation."""
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class AssistantChatRequest(BaseModel):
+    """Inbound general-assistant chat turn from the React client."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    transcript: str | None = Field(default=None, max_length=2000)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=20)
+    timezone: str | None = Field(default=None, max_length=100)
+    language: str | None = Field(default=None, max_length=20)
+
+
+class AssistantConfirmRequest(BaseModel):
+    """Confirmation for a pending destructive assistant action."""
+
+    id: str = Field(min_length=1, max_length=200)
+
+
 class TaskPayload(BaseModel):
     title: str | None = None
     description: str | None = None

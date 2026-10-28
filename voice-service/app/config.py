@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     llm_max_completion_tokens: int = 700
     ai_timeout_seconds: float = 12.0
     ai_max_retries: int = 1
+    assistant_history_limit: int = 12
+    assistant_tool_rounds: int = 4
+    assistant_reply_max_chars: int = 900
+    assistant_pending_ttl_seconds: int = 300
     stt_provider: str = "local"
     elevenlabs_api_key: str = ""
     elevenlabs_stt_model: str = "scribe_v2"

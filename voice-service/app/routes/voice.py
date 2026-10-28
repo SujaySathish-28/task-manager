@@ -2,9 +2,19 @@ import json
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
+from pydantic import ValidationError
 
 from ..config import settings
-from ..schemas import IntentCommand, SpeechRequest, TranscriptionResponse, VoiceCommandRequest
+from ..schemas import (
+    AssistantChatRequest,
+    AssistantConfirmRequest,
+    ChatTurn,
+    IntentCommand,
+    SpeechRequest,
+    TranscriptionResponse,
+    VoiceCommandRequest,
+)
+from ..services.assistant import chat_with_assistant, confirm_pending
 from ..services.intent import IntentPlan
 from ..services.interpreter import interpret
 from ..services.languages import language_name, normalize_language
@@ -97,6 +107,81 @@ async def speak(payload: SpeechRequest) -> Response:
             "X-TTS-Model": speech.model,
         },
     )
+
+
+@router.post("/chat")
+async def chat(request: Request, file: UploadFile | None = File(default=None)) -> dict:
+    """General assistant turn: optional audio, conversation history, and tools."""
+    content_type = request.headers.get("content-type", "")
+    transcript = ""
+    history: list[ChatTurn] = []
+    timezone = settings.user_timezone
+    requested_language: str | None = None
+    detected_language: str | None = None
+    detected_language_name: str | None = None
+
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        transcript = str(form.get("transcript") or "").strip()
+        timezone = str(form.get("timezone") or settings.user_timezone)
+        requested_language = normalize_language(str(form.get("language") or "") or None)
+        raw_history = form.get("history")
+        if raw_history:
+            try:
+                parsed_history = json.loads(str(raw_history))
+                history = [ChatTurn.model_validate(turn) for turn in parsed_history]
+            except (ValueError, TypeError, ValidationError) as exc:
+                raise HTTPException(status_code=422, detail="Invalid conversation history.") from exc
+        if file is not None:
+            transcription = await transcribe_audio(file, requested_language)
+            transcript = transcription.text
+            detected_language = transcription.language
+            detected_language_name = transcription.language_name
+    else:
+        try:
+            body = AssistantChatRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid chat request.") from exc
+        transcript = (body.transcript or "").strip()
+        history = body.history
+        timezone = body.timezone or settings.user_timezone
+        requested_language = normalize_language(body.language)
+
+    if not transcript:
+        raise HTTPException(status_code=422, detail="A transcript is required.")
+
+    result = await chat_with_assistant(transcript, history, timezone, requested_language, request)
+    language = result.language or detected_language or requested_language
+    language_label = detected_language_name or language_name(language)
+    pending = None
+    if result.pending is not None:
+        pending = {
+            "id": result.pending.id,
+            "tool": result.pending.tool,
+            "description": result.pending.description,
+        }
+    data = {
+        "reply": result.reply,
+        "language": language,
+        "languageName": language_label,
+        "transcript": transcript,
+        "actions": result.actions or [],
+        "pendingConfirmation": pending,
+        "needsClarification": False,
+        "requiresConfirmation": pending is not None,
+    }
+    return {"success": True, "data": data, "message": result.reply}
+
+
+@router.post("/chat/confirm")
+async def chat_confirm(payload: AssistantConfirmRequest, request: Request) -> dict:
+    """Execute a destructive action the user explicitly confirmed."""
+    outcome = await confirm_pending(payload.id, request)
+    return {
+        "success": True,
+        "data": {"reply": outcome.summary, "action": outcome.action},
+        "message": outcome.summary,
+    }
 
 
 @router.post("/command")

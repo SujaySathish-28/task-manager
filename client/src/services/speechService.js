@@ -5,7 +5,9 @@ const VOICE_LANG_PREFIX = { en: 'en', hi: 'hi', kn: 'kn', te: 'te', mr: 'mr', ta
 let activeAudio = null
 let activeUrl = null
 let activeFinish = null
+let activeRequestFinish = null
 let activeUtterance = null
+let activeUtteranceFinish = null
 let generation = 0
 
 const pickVoice = (language) => {
@@ -42,6 +44,12 @@ const releaseAudio = (result = 'canceled') => {
 }
 
 export const stopSpeaking = () => {
+  const finishUtterance = activeUtteranceFinish
+  activeUtteranceFinish = null
+  finishUtterance?.()
+  const finishRequest = activeRequestFinish
+  activeRequestFinish = null
+  finishRequest?.('canceled')
   generation += 1
   releaseAudio('canceled')
   if (activeUtterance) {
@@ -62,9 +70,11 @@ export const speak = (message, language = 'en', onDone) => {
     if (completed) return
     completed = true
     if (activeUtterance === utterance) activeUtterance = null
+    if (activeUtteranceFinish === finish) activeUtteranceFinish = null
     detachUtterance(utterance)
     if (token === generation) onDone?.()
   }
+  activeUtteranceFinish = finish
   const voice = pickVoice(language)
   if (voice) {
     utterance.voice = voice
@@ -80,52 +90,77 @@ export const speak = (message, language = 'en', onDone) => {
   return true
 }
 
-export const speakRemote = async (message, language = 'en', onDone) => {
-  if (typeof window === 'undefined' || typeof Audio === 'undefined') return 'failed'
+export const speakRemote = (message, language = 'en', onDone) => {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return Promise.resolve('failed')
   const token = ++generation
   releaseAudio('canceled')
+  const previousRequest = activeRequestFinish
+  activeRequestFinish = null
+  previousRequest?.('canceled')
   if (activeUtterance) {
     detachUtterance(activeUtterance)
     activeUtterance = null
   }
   window.speechSynthesis?.cancel()
 
-  let response
-  try {
-    response = await synthesizeSpeech(message, language)
-  } catch {
-    return token === generation ? 'failed' : 'canceled'
-  }
-  if (token !== generation) return 'canceled'
-
-  const blob = response.data instanceof Blob
-    ? response.data
-    : new Blob([response.data], { type: response.headers?.['content-type'] || 'audio/mpeg' })
-  if (!blob.size) return 'failed'
-
-  const url = URL.createObjectURL(blob)
-  const audio = new Audio(url)
-  activeUrl = url
-  activeAudio = audio
-
   return new Promise((resolve) => {
     let finished = false
+    let audio = null
+    let url = null
     const finish = (result) => {
       if (finished) return
       finished = true
+      if (activeRequestFinish === finish) activeRequestFinish = null
       if (activeFinish === finish) activeFinish = null
-      audio.onended = null
-      audio.onerror = null
-      if (activeAudio === audio) activeAudio = null
-      if (activeUrl === url) activeUrl = null
-      URL.revokeObjectURL(url)
+      if (audio) {
+        audio.onended = null
+        audio.onerror = null
+        try { audio.pause() } catch {}
+        if (activeAudio === audio) activeAudio = null
+        audio = null
+      }
+      if (url) {
+        URL.revokeObjectURL(url)
+        if (activeUrl === url) activeUrl = null
+        url = null
+      }
       if (result === 'played' && token === generation) onDone?.()
       resolve(result)
     }
-    activeFinish = finish
-    audio.onended = () => finish('played')
-    audio.onerror = () => finish('failed')
-    audio.play().catch(() => finish('failed'))
+    activeRequestFinish = finish
+
+    const run = async () => {
+      let response
+      try {
+        response = await synthesizeSpeech(message, language)
+      } catch {
+        finish(token === generation ? 'failed' : 'canceled')
+        return
+      }
+      if (finished || token !== generation) {
+        finish('canceled')
+        return
+      }
+
+      const blob = response.data instanceof Blob
+        ? response.data
+        : new Blob([response.data], { type: response.headers?.['content-type'] || 'audio/mpeg' })
+      if (!blob.size) {
+        finish('failed')
+        return
+      }
+
+      url = URL.createObjectURL(blob)
+      audio = new Audio(url)
+      activeUrl = url
+      activeAudio = audio
+      activeFinish = finish
+      audio.onended = () => finish('played')
+      audio.onerror = () => finish('failed')
+      audio.play().catch(() => finish('failed'))
+    }
+
+    run()
   })
 }
 

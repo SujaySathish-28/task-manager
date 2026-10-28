@@ -3,7 +3,7 @@ import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/useAuth'
 
 const primaryItems = [{ label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'Task Management', path: '/tasks', icon: '✓' }, { label: 'To-Do Lists', path: '/todo-lists', icon: '≡' }]
-const utilityItems = [{ label: 'AI Voice Assistant', path: '/voice-assistant', icon: '◌' }, { label: 'Settings', path: '/settings', icon: '⚙' }]
+const utilityItems = [{ label: 'AI Assistant', path: '/voice-assistant', icon: '◌' }, { label: 'Settings', path: '/settings', icon: '⚙' }]
 
 function AppLayout() {
   const { user, logout } = useAuth()

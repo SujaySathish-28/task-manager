@@ -1,0 +1,65 @@
+name: Desktop
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Desktop (lint + proxy tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            client/package-lock.json
+            desktop/package-lock.json
+      - run: npm ci --prefix client
+      - run: npm ci --prefix desktop
+      - name: Build client and package installers
+        run: npm run dist --prefix desktop
+        env:
+          TASKFLOW_API_URL: ${{ vars.TASKFLOW_API_URL }}
+          TASKFLOW_VOICE_URL: ${{ vars.TASKFLOW_VOICE_URL }}
+          TASKFLOW_ALARM_URL: ${{ vars.TASKFLOW_ALARM_URL }}
+          TASKFLOW_REQUIRE_REMOTE: ${{ startsWith(github.ref, 'refs/tags/') && '1' || '0' }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taskflow-windows
+          path: |
+            desktop/release/Taskflow-Setup.exe
+            desktop/release/Taskflow-Portable.exe
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            desktop/release/Taskflow-Setup.exe
+            desktop/release/Taskflow-Portable.exe

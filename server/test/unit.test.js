@@ -12,6 +12,11 @@ const {
   validateSignup,
 } = require('../utilities/validation')
 const { localDayRange } = require('../utilities/timezone')
+const {
+  defaultAssistantProfile,
+  supportedWakeWords,
+  validateAssistantProfileUpdate,
+} = require('../utilities/assistantValidation')
 
 test('task validation rejects invalid priority and accepts an undated task', () => {
   assert.throws(() => validateTaskFields({ title: 'Study', priority: 'Urgent' }), /Priority/)
@@ -43,7 +48,7 @@ test('voice parser resolves a reschedule to the stated day', () => {
 })
 
 test('voice validation keeps omitted update fields unset and enforces model limits', () => {
-  const update = validateVoiceCommand({ action: 'update_task', target: 'task', title: 'Study', needsClarification: false })
+  const update = validateVoiceCommand({ action: 'update_task', target: 'task', title: 'Study', description: 'Updated notes', needsClarification: false })
   assert.equal(update.priority, null)
   assert.equal(update.status, null)
   assert.throws(() => validateVoiceCommand({ action: 'create_task', target: 'task', title: 'x'.repeat(161), needsClarification: false }), /title is invalid/)
@@ -126,6 +131,36 @@ test('task search escaping neutralises regex metacharacters', () => {
   assert.equal(escapeRegex('a.b*c+d?'), 'a\\.b\\*c\\+d\\?')
   assert.equal(new RegExp(`^${escapeRegex('Study (DBMS)')}$`, 'i').test('Study (DBMS)'), true)
   assert.equal(new RegExp(`^${escapeRegex('Study (DBMS)')}$`, 'i').test('Study DBMS'), false)
+})
+
+test('assistant profile validation enforces its schema', () => {
+  assert.deepEqual(validateAssistantProfileUpdate({
+    displayName: '  Nova  ',
+    wakeWordProfile: 'nova',
+    voiceEnabled: false,
+    onboardingCompleted: true,
+  }), { displayName: 'Nova', wakeWordProfile: 'nova', voiceEnabled: false, onboardingCompleted: true })
+
+  assert.deepEqual(validateAssistantProfileUpdate({ notificationPreferences: { alarms: false } }), { notificationPreferences: { alarms: false } })
+  assert.throws(() => validateAssistantProfileUpdate({}), /at least one/)
+  assert.throws(() => validateAssistantProfileUpdate(null), /must be an object/)
+  assert.throws(() => validateAssistantProfileUpdate({ displayName: 'A' }), /at least 2/)
+  assert.throws(() => validateAssistantProfileUpdate({ displayName: 'x'.repeat(41) }), /40 characters/)
+  assert.throws(() => validateAssistantProfileUpdate({ displayName: 42 }), /must be a string/)
+  assert.throws(() => validateAssistantProfileUpdate({ wakeWordProfile: 'unknown' }), /Wake-word profile/)
+  assert.throws(() => validateAssistantProfileUpdate({ voiceEnabled: 'yes' }), /true or false/)
+  assert.throws(() => validateAssistantProfileUpdate({ voiceLanguage: 'not a tag!' }), /valid language tag/)
+  assert.throws(() => validateAssistantProfileUpdate({ notificationPreferences: { alarms: 'no' } }), /true or false/)
+  assert.throws(() => validateAssistantProfileUpdate({ notificationPreferences: { unsupported: true } }), /Unsupported notification/)
+  assert.throws(() => validateAssistantProfileUpdate({ unknownField: true }), /Unsupported assistant profile field/)
+  assert.deepEqual(supportedWakeWords, ['magnus', 'jarvis', 'nova', 'friday', 'athena'])
+})
+
+test('assistant defaults return a fresh notification preferences object', () => {
+  const first = defaultAssistantProfile()
+  const second = defaultAssistantProfile()
+  first.notificationPreferences.alarms = false
+  assert.equal(second.notificationPreferences.alarms, true)
 })
 
 test('task date range rejects a reversed window', () => {

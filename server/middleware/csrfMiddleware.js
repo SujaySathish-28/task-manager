@@ -14,6 +14,9 @@ const ensureCsrfCookie = (req, res, next) => {
 
 const requireCsrf = (req, res, next) => {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next()
+  // Bearer tokens are never attached automatically by a browser, so they are not
+  // vulnerable to CSRF. Cookie sessions still require the double-submit token.
+  if (/^Bearer\s+\S+\s*$/i.test(req.get('Authorization') || '')) return next()
   const cookieToken = req.cookies[CSRF_COOKIE]
   const headerToken = req.get('X-CSRF-Token')
   if (!cookieToken || !headerToken || cookieToken !== headerToken) return next(createError('CSRF validation failed.', 403))

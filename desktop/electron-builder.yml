@@ -1,0 +1,30 @@
+appId: com.taskflow.desktop
+productName: Taskflow
+directories:
+  output: release
+  buildResources: build
+files:
+  - electron/**/*
+  - renderer/**/*
+  - config.json
+  - package.json
+asar: true
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Taskflow
+  artifactName: Taskflow-Setup.${ext}
+portable:
+  artifactName: Taskflow-Portable.${ext}

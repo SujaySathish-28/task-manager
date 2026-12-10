@@ -1,4 +1,4 @@
-process.env.NODE_ENV = process.env.NODE_ENV || 'test'
+﻿process.env.NODE_ENV = process.env.NODE_ENV || 'test'
 process.env.MONGODB_URI = process.env.TEST_MONGODB_URI || 'mongodb://127.0.0.1:27017/task-manager-test'
 process.env.AUTH_SECRET = process.env.AUTH_SECRET || 'test-secret-that-is-long-enough-for-the-suite'
 process.env.AUTH_RATE_LIMIT = process.env.AUTH_RATE_LIMIT || '10000'
@@ -14,8 +14,10 @@ const Task = require('../../../models/Task')
 const TodoList = require('../../../models/TodoList')
 const TodoItem = require('../../../models/TodoItem')
 const VoiceCommand = require('../../../models/VoiceCommand')
+const AssistantProfile = require('../../../models/AssistantProfile')
+const Reminder = require('../../../models/Reminder')
 
-const COLLECTIONS = [Session, Task, TodoList, TodoItem, VoiceCommand]
+const COLLECTIONS = [Session, Task, TodoList, TodoItem, VoiceCommand, AssistantProfile, Reminder]
 
 const uniqueEmail = (label) => `${label}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}@example.com`
 
@@ -61,4 +63,6 @@ module.exports = {
   TodoList,
   TodoItem,
   VoiceCommand,
+  AssistantProfile,
+  Reminder,
 }

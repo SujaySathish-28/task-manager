@@ -1,15 +1,18 @@
 const express = require('express')
-const { csrf, login, logout, me, signup } = require('../controllers/authController')
+const { csrf, login, logout, me, mobileLogin, mobileSignup, signup } = require('../controllers/authController')
 const { requireAuth } = require('../middleware/authMiddleware')
 const { ensureCsrfCookie, requireCsrf } = require('../middleware/csrfMiddleware')
 const { authRateLimiter } = require('../middleware/rateLimiters')
 
 const router = express.Router()
-router.use(ensureCsrfCookie, requireCsrf)
-router.get('/csrf', csrf)
-router.post('/signup', authRateLimiter, signup)
-router.post('/login', authRateLimiter, login)
+
+router.get('/csrf', ensureCsrfCookie, csrf)
+router.post('/signup', authRateLimiter, ensureCsrfCookie, requireCsrf, signup)
+router.post('/login', authRateLimiter, ensureCsrfCookie, requireCsrf, login)
+router.post('/mobile/signup', authRateLimiter, mobileSignup)
+router.post('/mobile/login', authRateLimiter, mobileLogin)
 router.get('/me', requireAuth, me)
-router.post('/logout', requireAuth, logout)
+router.post('/mobile/logout', requireAuth, logout)
+router.post('/logout', ensureCsrfCookie, requireCsrf, requireAuth, logout)
 
 module.exports = router

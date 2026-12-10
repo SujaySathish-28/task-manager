@@ -16,10 +16,11 @@ const cookieOptions = (httpOnly) => ({
   maxAge: sessionDays * 24 * 60 * 60 * 1000,
 })
 
+const sessionExpiry = () => new Date(Date.now() + sessionDays * 24 * 60 * 60 * 1000)
+
 const createSession = async (userId) => {
   const rawToken = newToken()
-  const expiresAt = new Date(Date.now() + sessionDays * 24 * 60 * 60 * 1000)
-  await Session.create({ userId, tokenHash: hashToken(rawToken), expiresAt })
+  await Session.create({ userId, tokenHash: hashToken(rawToken), expiresAt: sessionExpiry() })
   return rawToken
 }
 
@@ -34,4 +35,4 @@ const clearSessionCookies = (res) => {
   res.clearCookie(CSRF_COOKIE, options)
 }
 
-module.exports = { SESSION_COOKIE, CSRF_COOKIE, hashToken, createSession, setSessionCookies, clearSessionCookies }
+module.exports = { SESSION_COOKIE, CSRF_COOKIE, hashToken, sessionExpiry, createSession, setSessionCookies, clearSessionCookies }

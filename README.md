@@ -1,6 +1,6 @@
 # Taskflow
 
-A full-stack MERN Task Manager with cookie-based authentication, independent scheduled tasks and To-Do Lists, a real-data dashboard, and a general AI voice assistant powered by ElevenLabs speech with an OpenAI-compatible LLM.
+A full-stack MERN Task Manager with cookie-based authentication, independent scheduled tasks and To-Do Lists, a real-data dashboard, a general AI voice assistant powered by ElevenLabs speech with an OpenAI-compatible LLM, and a Flutter Android companion with synced tasks and assistant personalization.
 
 ## Structure
 
@@ -16,14 +16,19 @@ task-manager/
   server/
     config/            Environment and database setup
     controllers/       Request handlers
-    middleware/        Error and request middleware
-    models/            User, Session, Task, To-Do, and VoiceCommand models
-    routes/            Auth, dashboard, task, To-Do, and voice routes
-    services/          Sessions, accounts, and validated voice command execution
+    middleware/        Error, auth, CSRF, and request middleware
+    models/            User, Session, Task, To-Do, AssistantProfile, and VoiceCommand models
+    routes/            Auth, dashboard, task, To-Do, assistant profile, and voice routes
+    services/          Sessions, accounts, assistant profiles, and validated voice command execution
     utilities/         Backend validation, response, and timezone helpers
   voice-service/
     app/                FastAPI service entrypoint
     requirements.txt    Pinned Python dependencies
+  mobile/
+    lib/core/           Config, models, API client, secure storage, theme, widgets
+    lib/features/       Auth, onboarding, dashboard, tasks, assistant, settings, home
+    test/               Flutter unit, controller, and widget tests
+    README.md           Android setup, API contracts, and Phase 1 limitations
 ```
 
 ## Install and configure
@@ -45,6 +50,8 @@ Copy-Item .env.example .env
 ```
 
 Update `server/.env` with your MongoDB connection string. For local MongoDB, `mongodb://127.0.0.1:27017/task-manager` works. For MongoDB Atlas, replace `MONGODB_URI` with the SRV connection string and allow your development IP in Atlas Network Access. Use a long random `AUTH_SECRET`. For a cross-site HTTPS deployment, set `COOKIE_SAME_SITE=none`, `NODE_ENV=production`, and serve both frontend and API over HTTPS. Never commit either `.env` file.
+
+The Android app needs Flutter 3.50+, JDK 17, and Android SDK platform 37. It has no `.env` file; the API URL is supplied with `--dart-define` at build time. See [mobile/README.md](mobile/README.md).
 
 ## Run locally
 
@@ -68,6 +75,16 @@ npm run dev:voice
 ```
 
 Open `http://localhost:5173`. Verify the API at `http://localhost:5000/api/health`; it should return HTTP 200 JSON with `status: "ok"`. The client API base URL is controlled by `client/.env` using `VITE_API_URL`.
+
+To run the Android app (emulator):
+
+```powershell
+cd mobile
+flutter pub get
+flutter run --dart-define=API_BASE_URL=http://10.0.2.2:5000/api
+```
+
+For a physical device, replace `10.0.2.2` with the development machine's LAN address. Debug builds allow local HTTP; release builds require HTTPS. See [mobile/README.md](mobile/README.md) for device, NDK, and build details.
 
 The client proxies `/voice-service` to `http://127.0.0.1:8001` in development, so browser cookies and CSRF checks work without cross-origin configuration. On this laptop port 8000 is used by Docker Desktop, which is why the voice service defaults to 8001.
 
@@ -140,6 +157,9 @@ All responses use `{ success, data, error, message }`. Browser requests use an H
 GET  /api/auth/csrf
 POST /api/auth/signup
 POST /api/auth/login
+POST /api/auth/mobile/signup
+POST /api/auth/mobile/login
+POST /api/auth/mobile/logout
 GET  /api/auth/me
 POST /api/auth/logout
 ```
@@ -163,6 +183,17 @@ Example signup and login payloads:
 ```
 
 Call `GET /api/auth/csrf` first for non-browser clients, retain both response cookies, and send the `tm_csrf` value as `X-CSRF-Token` on signup, login, and logout. The `/api/auth/me` endpoint derives identity exclusively from the verified session cookie.
+
+The mobile endpoints return `{ user, token, tokenType: "Bearer", expiresAt }`. The opaque token is stored server-side in the existing `Session` collection and sent as `Authorization: Bearer <token>`. Auth middleware accepts either that header or the web cookie; CSRF validation is skipped only for bearer-token requests. Mobile logout deletes the session record. The Android app keeps the token in Keystore-backed secure storage and clears it on logout, 401, or failed restore.
+
+## Assistant profile API
+
+```http
+GET   /api/assistant/profile
+PATCH /api/assistant/profile
+```
+
+The protected assistant profile stores `displayName`, `wakeWordProfile` (`magnus`, `jarvis`, `nova`, `friday`, `athena`), `voiceEnabled`, `voiceRepliesEnabled`, `voiceLanguage`, `notificationPreferences`, and `onboardingCompleted`. A display name is only a label; it never changes the spoken wake word. Profiles are created on first read with default values and are deleted with the owning account.
 
 ## To-Do Lists API
 
@@ -195,7 +226,7 @@ Authenticated application routes are rendered inside the shared responsive layou
 /settings          Authenticated profile settings
 ```
 
-The dashboard fetches `GET /api/dashboard`, a protected summary that returns task totals by status, today’s scheduled tasks, upcoming tasks, recently created tasks, and To-Do list progress. Dates are formatted in the browser’s local timezone. Loading skeletons, retryable errors, empty states, profile/logout controls, notifications, and responsive mobile navigation are handled by the shared UI shell.
+The dashboard fetches `GET /api/dashboard`, a protected summary that returns task totals by status, today’s scheduled tasks, upcoming tasks, recently created tasks, and To-Do list progress. Dates are formatted in the browser’s local timezone. Loading skeletons, retryable errors, empty states, profile/logout controls, notifications, and responsive mobile navigation are handled by the shared UI shell. The Android app mirrors the dashboard and scheduled-task experience through the same protected API.
 
 ## Scheduled task API
 
@@ -207,7 +238,7 @@ PATCH  /api/tasks/:id
 DELETE /api/tasks/:id
 ```
 
-Task writes require the authenticated session and CSRF header. Every query includes the authenticated `userId`; IDs, enums, dates, title length, and request bodies are validated server-side.
+Task writes require the authenticated session and CSRF header. Every query includes the authenticated `userId`; IDs, enums, dates, title length, and request bodies are validated server-side. The Android app calls these same endpoints with bearer auth; its list view loads up to the first 100 matching tasks.
 
 ## AI assistant
 
@@ -239,9 +270,15 @@ npm run test:integration
 cd ../client
 npm run lint
 npm run build
+cd ../mobile
+flutter analyze
+flutter test
+flutter build apk --debug
 ```
 
-The integration suite covers authentication, password hashing, protected routes, dashboard access, task CRUD, To-Do CRUD and ownership, cascade deletion, voice preview/execution, and invalid voice actions. Do not point `TEST_MONGODB_URI` at production.
+The integration suite covers authentication, mobile bearer sessions, assistant profiles, password hashing, protected routes, dashboard access, task CRUD, To-Do CRUD and ownership, cascade deletion, voice preview/execution, and invalid voice actions. Do not point `TEST_MONGODB_URI` at production.
+
+The Flutter suite has 18 passing tests covering the auth/session controller, task controller and filters, model parsing, login validation, and task-tile interaction. `flutter build apk --debug` produces `mobile/build/app/outputs/flutter-apk/app-debug.apk`; a debug APK has been built successfully but has not yet been exercised on a physical device or emulator.
 
 FastAPI assistant settings are `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL`, `LLM_MODEL`, `ASSISTANT_HISTORY_LIMIT`, `ASSISTANT_TOOL_ROUNDS`, `ASSISTANT_REPLY_MAX_CHARS`, and `ASSISTANT_PENDING_TTL_SECONDS` in `voice-service/.env`. The browser never receives the key. With no provider configured, the general assistant reports that it is unconfigured; the legacy `/voice/command` route still uses its finite deterministic parser. The assistant can return conversational replies, but only allowlisted task/To-Do tools are sent to Express. Provider output is validated against the Python schemas, and all execution is scoped through the authenticated Express session.
 
@@ -270,12 +307,17 @@ FastAPI assistant settings are `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL`, `LL
 - [ ] `Start conversation` begins a hands-free loop and requires no per-message record/send clicks.
 - [ ] Speaking while the assistant is replying interrupts playback and starts a new turn.
 - [ ] Deleting a task, list, or item from the assistant shows a confirmation card before it runs.
+- [ ] `mobile` starts with `--dart-define=API_BASE_URL=http://10.0.2.2:5000/api`.
+- [ ] Mobile signup/login persists after restarting the app.
+- [ ] Mobile dashboard, task create/edit/complete/delete, onboarding, and settings work against the local API.
+- [ ] `flutter analyze`, `flutter test`, and `flutter build apk --debug` pass in `mobile`.
 
 ## Security controls
 
 - Passwords use bcrypt hashes and are excluded from serialized user responses.
-- Sessions use server-side records and HttpOnly cookies; CSRF headers protect state-changing requests.
-- Production requires a long `AUTH_SECRET` and HTTPS for cross-site cookies.
+- Session tokens use server-side records and HttpOnly cookies; CSRF headers protect state-changing requests.
+- The Android app stores its opaque bearer token in Keystore-backed secure storage, sends it only to the Taskflow API, and clears it on logout or 401. Mobile CSRF is skipped only for bearer-authenticated requests.
+- Production requires a long `AUTH_SECRET` and HTTPS for cross-site cookies and Android release builds.
 - Helmet headers, 32 KB JSON request limits, API/auth/voice rate limits, and strict validation are enabled.
 - Task, list, item, dashboard, and voice queries are scoped to the authenticated session user.
 - AI output is parsed as JSON and validated against an allowlist; it cannot submit database queries or arbitrary code.
@@ -287,3 +329,4 @@ FastAPI assistant settings are `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL`, `LL
 - The legacy rule parser intentionally supports a finite command grammar and is only used by `/voice/command`; the chat page requires an LLM provider.
 - Recorded audio is transcribed remotely by ElevenLabs, so voice turns depend on provider latency. Typed messages use the same assistant flow without audio.
 - Hands-free mode uses browser-side voice activity detection rather than a full-duplex streaming provider. Each turn starts after 800 ms of silence, and speaker echo can occasionally interrupt playback; headphones give the most reliable experience.
+- The Android app is Phase 1: it has no wake-word detection, audio capture, notifications, To-Do lists, offline cache, or production signing yet. It fetches at most the first 100 matching tasks and has not been runtime-tested on a device/emulator. See [mobile/README.md](mobile/README.md).

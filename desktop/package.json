@@ -1,0 +1,27 @@
+{
+  "name": "taskflow-desktop",
+  "productName": "Taskflow",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Taskflow Windows desktop client",
+  "author": "Taskflow",
+  "license": "ISC",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "concurrently -k -n client,electron -c green,cyan \"npm --prefix ../client run dev\" \"wait-on http://localhost:5173 && cross-env TASKFLOW_DEV_URL=http://localhost:5173 electron .\"",
+    "build:renderer": "npm --prefix ../client run build -- --mode desktop",
+    "config": "node scripts/write-config.mjs",
+    "package": "npm run build:renderer && npm run config && electron-builder --win nsis portable --publish never",
+    "dist": "npm run package",
+    "test": "node --test",
+    "lint": "node --check electron/main.js && node --check electron/preload.js && node --check electron/server.js && node --check electron/proxy.js && node --check electron/config.js && node --check scripts/write-config.mjs"
+  },
+  "devDependencies": {
+    "concurrently": "^10.0.7",
+    "cross-env": "^10.1.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "wait-on": "^9.5.1"
+  }
+}

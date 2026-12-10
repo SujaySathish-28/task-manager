@@ -5,6 +5,7 @@ const Task = require('../models/Task')
 const TodoList = require('../models/TodoList')
 const TodoItem = require('../models/TodoItem')
 const VoiceCommand = require('../models/VoiceCommand')
+const AssistantProfile = require('../models/AssistantProfile')
 
 const BCRYPT_ROUNDS = 12
 
@@ -29,6 +30,7 @@ const deleteAccountData = async (userId) => {
   await TodoList.deleteMany({ userId })
   await Task.deleteMany({ userId })
   await VoiceCommand.deleteMany({ userId })
+  await AssistantProfile.deleteMany({ userId })
   await Session.deleteMany({ userId })
   await User.deleteOne({ _id: userId })
 }

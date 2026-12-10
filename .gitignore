@@ -1,12 +1,37 @@
+# Flutter mobile build artifacts
+mobile/build/
+mobile/.dart_tool/
+mobile/.metadata/
+
+# Node / Electron / Desktop
 node_modules/
-.env
-.env.*
 dist/
 coverage/
 *.log
 .DS_Store
+
+# Environment
+.env
+.env.*
+
+# Python / Voice service
 voice-service/.venv/
+voice-service/.env
 voice-service/__pycache__/
 voice-service/**/*.pyc
+
+# pytest
 .pytest_cache/
 **/.pytest_cache/
+
+# Python
+__pycache__/
+*.pyc
+
+# Android
+*.apk
+/app/build/
+
+# Flutter specific
+.flutter-plugins-dependencies
+.pub-cache/

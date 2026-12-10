@@ -35,3 +35,6 @@ __pycache__/
 # Flutter specific
 .flutter-plugins-dependencies
 .pub-cache/
+
+#desktop
+desktop/release/

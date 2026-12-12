@@ -1,4 +1,6 @@
-﻿import 'package:material_ui/material_ui.dart';
+﻿import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import 'app.dart';
@@ -8,6 +10,9 @@ import 'core/notifications/notification_service.dart';
 import 'core/storage/secure_token_store.dart';
 import 'features/alarms/data/alarm_repository.dart';
 import 'features/alarms/presentation/alarm_controller.dart';
+import 'features/assistant/data/voice_api.dart';
+import 'features/assistant/data/voice_platform.dart';
+import 'features/assistant/presentation/voice_assistant_controller.dart';
 import 'features/auth/data/auth_repository.dart';
 import 'features/auth/presentation/auth_controller.dart';
 import 'features/dashboard/data/dashboard_repository.dart';
@@ -40,6 +45,8 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
   late final AlarmController _alarmController;
   late final DashboardRepository _dashboardRepository;
   late final NotificationService _notificationService;
+  late final HttpVoiceApi _voiceApi;
+  late final VoiceAssistantController _voiceController;
 
   @override
   void initState() {
@@ -61,9 +68,26 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     _reminderController = ReminderController(HttpReminderRepository(_apiClient), _notificationService);
     _alarmController = AlarmController(LocalAlarmRepository(_notificationService));
     _dashboardRepository = HttpDashboardRepository(_apiClient);
+
+    _voiceApi = HttpVoiceApi(
+      baseUrl: AppConfig.voiceApiUrl,
+      tokenProvider: _tokenStore.read,
+    );
+    _voiceController = VoiceAssistantController(
+      platform: MethodChannelVoicePlatform(),
+      api: _voiceApi,
+      permissions: PermissionHandlerVoicePermissions(),
+    );
+    _voiceApi.onUnauthorized = () {
+      unawaited(_authController.handleUnauthorized());
+    };
+
     _apiClient.onUnauthorized = _authController.handleUnauthorized;
     _authController.addListener(_handleAuthChanged);
+    _assistantProfileController.addListener(_handleAssistantProfileChanged);
     _authController.initialize();
+    _voiceController.initialize();
+    _voiceController.updateProfile(_assistantProfileController.profile);
     _notificationService.initialize();
     _alarmController.load();
   }
@@ -72,15 +96,24 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     if (_authController.status == AuthStatus.unauthenticated) {
       _taskController.reset();
       _reminderController.reset();
+      unawaited(_voiceController.reset());
     } else if (_authController.status == AuthStatus.authenticated) {
       _reminderController.load(force: true);
       _alarmController.load(force: true);
+      unawaited(_voiceController.initialize());
+      _voiceController.updateProfile(_assistantProfileController.profile);
     }
+  }
+
+  void _handleAssistantProfileChanged() {
+    _voiceController.updateProfile(_assistantProfileController.profile);
   }
 
   @override
   void dispose() {
     _authController.removeListener(_handleAuthChanged);
+    _assistantProfileController.removeListener(_handleAssistantProfileChanged);
+    _voiceController.dispose();
     _assistantProfileController.dispose();
     _taskController.dispose();
     _reminderController.dispose();
@@ -98,6 +131,9 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
         ChangeNotifierProvider<AuthController>.value(value: _authController),
         ChangeNotifierProvider<AssistantProfileController>.value(
           value: _assistantProfileController,
+        ),
+        ChangeNotifierProvider<VoiceAssistantController>.value(
+          value: _voiceController,
         ),
         ChangeNotifierProvider<TaskController>.value(value: _taskController),
         ChangeNotifierProvider<ReminderController>.value(value: _reminderController),

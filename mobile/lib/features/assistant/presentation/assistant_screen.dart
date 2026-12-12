@@ -4,24 +4,115 @@ import 'package:provider/provider.dart';
 import '../../../core/utils/wake_word_profiles.dart';
 import '../../../core/widgets/app_backdrop.dart';
 import '../../../core/widgets/assistant_orb.dart';
+import '../../../core/widgets/error_banner.dart';
 import '../../../core/widgets/microphone_permission_tile.dart';
 import '../../../core/widgets/section_card.dart';
 import '../../onboarding/presentation/assistant_profile_controller.dart';
+import '../data/voice_api.dart';
+import 'voice_assistant_controller.dart';
+import 'wake_word_status.dart';
 
-class AssistantScreen extends StatelessWidget {
+/// Voice console for Phase 3: wake-word listening, push-to-talk, typed
+/// fallback, and the spoken conversation.
+class AssistantScreen extends StatefulWidget {
   const AssistantScreen({super.key, this.onOpenSettings});
 
   final VoidCallback? onOpenSettings;
+
+  @override
+  State<AssistantScreen> createState() => _AssistantScreenState();
+}
+
+class _AssistantScreenState extends State<AssistantScreen> {
+  final TextEditingController _textController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
+  int _lastTurnCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      context.read<VoiceAssistantController>().refreshModelStatus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _textController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _scrollToConversation() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_scrollController.hasClients) return;
+      _scrollController.animateTo(
+        _scrollController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOutCubic,
+      );
+    });
+  }
+
+  Future<void> _sendTypedCommand(VoiceAssistantController controller) async {
+    final text = _textController.text.trim();
+    if (text.isEmpty || controller.busy) return;
+    _textController.clear();
+    await controller.sendTextCommand(text);
+  }
+
+  Future<void> _toggleListening(
+    VoiceAssistantController controller,
+    bool enabled,
+  ) async {
+    final started = await controller.setListening(enabled);
+    if (!mounted || started || !enabled) return;
+    final message = controller.error;
+    if (message != null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final profile = context.watch<AssistantProfileController>().profile;
-    final displayName = profile?.displayName ?? 'Magnus';
-    final wakeWord = wakeWordLabel(profile?.wakeWordProfile ?? 'magnus');
-    final voiceEnabled = profile?.voiceEnabled ?? true;
-    final repliesEnabled = profile?.voiceRepliesEnabled ?? true;
+    final controller = context.watch<VoiceAssistantController>();
+    final displayName = profile?.displayName ?? controller.displayName;
+    final keyword = wakeWordLabel(profile?.wakeWordProfile ?? controller.keyword);
+    final phase = controller.phase;
+
+    final turnCount = controller.turns.length;
+    if (turnCount != _lastTurnCount) {
+      _lastTurnCount = turnCount;
+      _scrollToConversation();
+    }
+
+    final starting = phase == VoiceAssistantPhase.starting;
+    final capturing = phase == VoiceAssistantPhase.capturing;
+    final thinking = phase == VoiceAssistantPhase.thinking;
+    final speaking = phase == VoiceAssistantPhase.speaking;
+    final stopCurrent = thinking || speaking;
+
+    final actionLabel = capturing
+        ? 'Done'
+        : stopCurrent
+        ? 'Cancel'
+        : starting
+        ? 'Starting…'
+        : 'Talk now';
+    final actionIcon = capturing
+        ? Icons.check_rounded
+        : stopCurrent
+        ? Icons.stop_rounded
+        : Icons.mic_rounded;
+    final actionEnabled =
+        !starting && !controller.provisioning && !controller.sending;
+
     return Scaffold(
       backgroundColor: Colors.transparent,
       appBar: AppBar(
@@ -32,7 +123,7 @@ class AssistantScreen extends StatelessWidget {
         actions: [
           IconButton(
             tooltip: 'Assistant settings',
-            onPressed: onOpenSettings,
+            onPressed: widget.onOpenSettings,
             icon: const Icon(Icons.tune_rounded),
           ),
           const SizedBox(width: 8),
@@ -43,42 +134,19 @@ class AssistantScreen extends StatelessWidget {
           top: false,
           bottom: false,
           child: ListView(
+            controller: _scrollController,
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 110),
             children: [
               Center(
                 child: Column(
                   children: [
-                    const AssistantOrb(size: 132),
-                    const SizedBox(height: 22),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: scheme.surfaceContainerHighest,
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.mic_off_rounded,
-                            size: 14,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            'NOT LISTENING YET',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.8,
-                            ),
-                          ),
-                        ],
-                      ),
+                    AssistantOrb(
+                      size: 118,
+                      animate: phase != VoiceAssistantPhase.off,
+                      icon: _orbIcon(phase),
                     ),
+                    const SizedBox(height: 20),
+                    _StatusChip(phase: phase),
                     const SizedBox(height: 14),
                     Text(
                       displayName,
@@ -90,98 +158,231 @@ class AssistantScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      'Wake word: “Hey $wakeWord”',
+                      'Wake word “$keyword” · detected on this device',
                       style: theme.textTheme.bodyMedium?.copyWith(
                         color: scheme.onSurfaceVariant,
                       ),
                       textAlign: TextAlign.center,
                     ),
-                    const SizedBox(height: 20),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 460),
-                      child: Text(
-                        'Your assistant identity is ready. Wake-word listening, '
-                        'speech capture, and voice actions arrive in the voice '
-                        'phase — this build never listens in the background.',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                          height: 1.5,
-                        ),
-                        textAlign: TextAlign.center,
-                      ),
-                    ),
                   ],
                 ),
               ),
-              const SizedBox(height: 28),
+              const SizedBox(height: 22),
+              if (controller.error != null) ...[
+                ErrorBanner(message: controller.error!),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: controller.clearError,
+                    child: const Text('Dismiss'),
+                  ),
+                ),
+                const SizedBox(height: 4),
+              ],
+              if (controller.notice != null) ...[
+                _NoticeBar(
+                  message: controller.notice!,
+                  onDismiss: controller.clearNotice,
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (!controller.microphoneGranted && controller.initialized) ...[
+                SectionCard(
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.mic_off_rounded,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          'Microphone access is off. Allow it below to use '
+                          'wake words and spoken commands.',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+              FilledButton.icon(
+                onPressed: actionEnabled
+                    ? () {
+                        if (capturing) {
+                          controller.stopCaptureEarly();
+                        } else if (stopCurrent) {
+                          controller.cancel();
+                        } else {
+                          controller.pushToTalk();
+                        }
+                      }
+                    : null,
+                icon: Icon(actionIcon),
+                label: Text(actionLabel),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(56),
+                ),
+              ),
+              const SizedBox(height: 20),
               SectionCard(
+                padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Profile', style: theme.textTheme.titleMedium),
-                    const SizedBox(height: 14),
-                    _InfoRow(
-                      icon: Icons.badge_outlined,
-                      label: 'Display name',
-                      value: displayName,
+                    SwitchListTile.adaptive(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Wake-word listening'),
+                      subtitle: Text(
+                        controller.hasAccessKey
+                            ? 'Always-on listening runs in a foreground service. '
+                                  'Audio is processed on-device and never uploaded.'
+                            : 'Add PORCUPINE_ACCESS_KEY at build time to enable '
+                                  'on-device wake words. Push-to-talk still works.',
+                      ),
+                      value: controller.continuous,
+                      onChanged:
+                          controller.provisioning || !controller.platformSupported
+                          ? null
+                          : (value) => _toggleListening(controller, value),
                     ),
-                    const SizedBox(height: 12),
-                    _InfoRow(
-                      icon: Icons.graphic_eq_rounded,
-                      label: 'Wake-word profile',
-                      value: 'Hey $wakeWord',
-                    ),
-                    const SizedBox(height: 12),
-                    _InfoRow(
-                      icon: Icons.record_voice_over_outlined,
-                      label: 'Voice input',
-                      value: voiceEnabled ? 'Enabled' : 'Disabled',
-                    ),
-                    const SizedBox(height: 12),
-                    _InfoRow(
-                      icon: Icons.volume_up_outlined,
-                      label: 'Spoken replies',
-                      value: repliesEnabled ? 'Enabled' : 'Disabled',
-                    ),
-                    const SizedBox(height: 16),
-                    OutlinedButton.icon(
-                      onPressed: onOpenSettings,
-                      icon: const Icon(Icons.edit_outlined),
-                      label: const Text('Personalize assistant'),
-                    ),
+                    const Divider(height: 22),
+                    WakeWordStatusRow(controller: controller),
+                    if (!controller.platformSupported) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'Voice controls are available in the Android app only.',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
+              if (controller.pendingConfirmation != null) ...[
+                const SizedBox(height: 16),
+                _PendingConfirmationCard(
+                  controller: controller,
+                  pending: controller.pendingConfirmation!,
+                ),
+              ],
               const SizedBox(height: 20),
               SectionCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'Coming in the voice phase',
-                      style: theme.textTheme.titleMedium,
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Conversation',
+                            style: theme.textTheme.titleMedium,
+                          ),
+                        ),
+                        if (controller.turns.isNotEmpty)
+                          TextButton(
+                            onPressed: controller.clearConversation,
+                            child: const Text('Clear'),
+                          ),
+                      ],
                     ),
+                    const SizedBox(height: 8),
+                    if (controller.turns.isEmpty &&
+                        controller.partialTranscript.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 18),
+                        child: Text(
+                          'Say “$keyword”, tap Talk now, or type a command. '
+                          'Try “What are my priorities today?”',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            height: 1.5,
+                          ),
+                        ),
+                      ),
+                    for (final turn in controller.turns)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: _TurnBubble(
+                          text: turn.text,
+                          isUser: turn.role == VoiceTurnRole.user,
+                        ),
+                      ),
+                    if (controller.partialTranscript.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: _TurnBubble(
+                          text: controller.partialTranscript,
+                          isUser: true,
+                          muted: true,
+                        ),
+                      ),
+                    if (capturing && controller.partialTranscript.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          children: [
+                            const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            const SizedBox(width: 10),
+                            Text(
+                              'Listening…',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    if (speaking)
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.volume_up_rounded,
+                            size: 16,
+                            color: scheme.primary,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            'Speaking the reply…',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.primary,
+                            ),
+                          ),
+                        ],
+                      ),
                     const SizedBox(height: 12),
-                    _PlannedFeature(
-                      icon: Icons.hearing_rounded,
-                      title: 'Wake-word detection',
-                      message: 'Say “Hey $wakeWord” to summon the assistant.',
-                    ),
-                    const _PlannedFeature(
-                      icon: Icons.mic_rounded,
-                      title: 'Push-to-talk',
-                      message: 'Capture a command when you choose to speak.',
-                    ),
-                    const _PlannedFeature(
-                      icon: Icons.playlist_add_check_rounded,
-                      title: 'Voice task capture',
-                      message: 'Create and reschedule tasks hands-free.',
-                    ),
-                    const _PlannedFeature(
-                      icon: Icons.wb_sunny_outlined,
-                      title: 'Spoken daily brief',
-                      message: 'Hear your priorities and due dates each day.',
-                      isLast: true,
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _textController,
+                            enabled: !controller.busy,
+                            textInputAction: TextInputAction.send,
+                            onSubmitted: (_) => _sendTypedCommand(controller),
+                            decoration: const InputDecoration(
+                              hintText: 'Or type a command…',
+                              prefixIcon: Icon(Icons.keyboard_alt_outlined),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        IconButton.filledTonal(
+                          tooltip: 'Send command',
+                          onPressed: controller.busy
+                              ? null
+                              : () => _sendTypedCommand(controller),
+                          icon: const Icon(Icons.send_rounded),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -189,8 +390,8 @@ class AssistantScreen extends StatelessWidget {
               const SizedBox(height: 20),
               const MicrophonePermissionTile(
                 description:
-                    'Optional today. Required before background wake-word '
-                    'listening can be enabled in the voice phase.',
+                    'Required for wake words and speech capture. You can '
+                    'revoke it at any time in Android Settings.',
               ),
             ],
           ),
@@ -200,106 +401,215 @@ class AssistantScreen extends StatelessWidget {
   }
 }
 
-class _InfoRow extends StatelessWidget {
-  const _InfoRow({
-    required this.icon,
-    required this.label,
-    required this.value,
-  });
+IconData _orbIcon(VoiceAssistantPhase phase) {
+  return switch (phase) {
+    VoiceAssistantPhase.starting => Icons.hourglass_top_rounded,
+    VoiceAssistantPhase.listening => Icons.graphic_eq_rounded,
+    VoiceAssistantPhase.capturing => Icons.mic_rounded,
+    VoiceAssistantPhase.thinking => Icons.auto_awesome_rounded,
+    VoiceAssistantPhase.speaking => Icons.volume_up_rounded,
+    VoiceAssistantPhase.off => Icons.auto_awesome_rounded,
+  };
+}
 
-  final IconData icon;
-  final String label;
-  final String value;
+class _StatusChip extends StatelessWidget {
+  const _StatusChip({required this.phase});
+
+  final VoiceAssistantPhase phase;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Row(
-      children: [
-        Icon(icon, size: 20, color: scheme.onSurfaceVariant),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Text(label, style: Theme.of(context).textTheme.bodyMedium),
-        ),
-        Text(
-          value,
-          style: Theme.of(context).textTheme.bodyMedium
-              ?.copyWith(fontWeight: FontWeight.w700),
-        ),
-      ],
+    final (label, color) = switch (phase) {
+      VoiceAssistantPhase.off => (
+        'NOT LISTENING',
+        scheme.onSurfaceVariant,
+      ),
+      VoiceAssistantPhase.starting => ('STARTING', scheme.primary),
+      VoiceAssistantPhase.listening => ('LISTENING', scheme.primary),
+      VoiceAssistantPhase.capturing => ('LISTENING TO YOU', scheme.tertiary),
+      VoiceAssistantPhase.thinking => ('THINKING', scheme.secondary),
+      VoiceAssistantPhase.speaking => ('SPEAKING', scheme.secondary),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(99),
+        border: Border.all(color: color.withValues(alpha: 0.3)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 7),
+          Text(
+            label,
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: color,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.8,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
 
-class _PlannedFeature extends StatelessWidget {
-  const _PlannedFeature({
-    required this.icon,
-    required this.title,
-    required this.message,
-    this.isLast = false,
+class _PendingConfirmationCard extends StatelessWidget {
+  const _PendingConfirmationCard({
+    required this.controller,
+    required this.pending,
   });
 
-  final IconData icon;
-  final String title;
-  final String message;
-  final bool isLast;
+  final VoiceAssistantController controller;
+  final PendingVoiceConfirmation pending;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return SectionCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.gpp_maybe_rounded, color: scheme.tertiary),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Confirm this action',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            pending.description.isEmpty
+                ? 'The assistant needs permission before it continues.'
+                : pending.description,
+            style: theme.textTheme.bodyMedium?.copyWith(height: 1.4),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton(
+                  onPressed: controller.busy
+                      ? null
+                      : () => controller.confirmPending(),
+                  child: const Text('Confirm'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: controller.busy
+                      ? null
+                      : controller.dismissPending,
+                  child: const Text('Not now'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TurnBubble extends StatelessWidget {
+  const _TurnBubble({
+    required this.text,
+    required this.isUser,
+    this.muted = false,
+  });
+
+  final String text;
+  final bool isUser;
+  final bool muted;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: EdgeInsets.only(bottom: isLast ? 0 : 16),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(
-              color: scheme.primaryContainer.withValues(alpha: 0.6),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Icon(icon, size: 20, color: scheme.primary),
+    final background = isUser
+        ? scheme.primaryContainer.withValues(alpha: muted ? 0.45 : 0.85)
+        : scheme.surfaceContainerHighest.withValues(alpha: 0.9);
+    final foreground = isUser ? scheme.onPrimaryContainer : scheme.onSurface;
+    return Align(
+      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 520),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: background,
+          borderRadius: BorderRadius.only(
+            topLeft: const Radius.circular(16),
+            topRight: const Radius.circular(16),
+            bottomLeft: Radius.circular(isUser ? 16 : 4),
+            bottomRight: Radius.circular(isUser ? 4 : 16),
           ),
-          const SizedBox(width: 12),
+        ),
+        child: Text(
+          text,
+          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+            color: foreground,
+            height: 1.4,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NoticeBar extends StatelessWidget {
+  const _NoticeBar({required this.message, required this.onDismiss});
+
+  final String message;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+      decoration: BoxDecoration(
+        color: scheme.secondaryContainer.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.info_outline_rounded,
+            size: 20,
+            color: scheme.onSecondaryContainer,
+          ),
+          const SizedBox(width: 10),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        title,
-                        style: Theme.of(context).textTheme.titleSmall,
-                      ),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: scheme.secondaryContainer.withValues(alpha: 0.7),
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                      child: Text(
-                        'Planned',
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: scheme.onSecondaryContainer,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  message,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: scheme.onSurfaceVariant),
-                ),
-              ],
+            child: Text(
+              message,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: scheme.onSecondaryContainer,
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Dismiss',
+            visualDensity: VisualDensity.compact,
+            onPressed: onDismiss,
+            icon: Icon(
+              Icons.close_rounded,
+              size: 18,
+              color: scheme.onSecondaryContainer,
             ),
           ),
         ],

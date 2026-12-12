@@ -395,8 +395,11 @@ class _IdentityStep extends StatelessWidget {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    'Wake-word listening is not active yet. This choice is '
-                    'saved for the upcoming voice phase.',
+                    hasBuiltInWakeWordModel(wakeWordProfile)
+                        ? 'This keyword ships with the on-device engine. '
+                              'Listening stays off until you enable it after setup.'
+                        : 'This keyword is prepared once on this device, then '
+                              'detected offline. Listening stays off until you enable it.',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: scheme.onSecondaryContainer,
                     ),
@@ -476,7 +479,7 @@ class _PreferencesStep extends StatelessWidget {
                 Text('Notifications', style: theme.textTheme.titleMedium),
                 const SizedBox(height: 4),
                 Text(
-                  'Saved now; delivery arrives in a later phase.',
+                  'Saved now; you can change these any time in Settings.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),
@@ -637,7 +640,7 @@ class _WakeWordTile extends StatelessWidget {
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  '“Hey ${option.label}”',
+                  '“${option.label}”',
                   style: Theme.of(context).textTheme.titleSmall
                       ?.copyWith(fontWeight: FontWeight.w700),
                 ),

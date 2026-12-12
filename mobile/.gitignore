@@ -7,10 +7,13 @@
 .atom/
 .build/
 .buildlog/
-.history
+.history/
 .svn/
 .swiftpm/
 migrate_working_dir/
+
+# IDE/Eclipse metadata
+.metadata
 
 # IntelliJ related
 *.iml

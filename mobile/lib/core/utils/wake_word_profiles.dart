@@ -45,3 +45,9 @@ bool isSuggestedAssistantName(String name) {
 bool isSupportedWakeWord(String id) {
   return wakeWordProfiles.any((profile) => profile.id == id);
 }
+
+/// Whether the profile can use a Porcupine keyword that ships with the SDK.
+///
+/// `jarvis` needs no training. The other profiles need a custom `.ppn` model,
+/// provisioned once and then detected fully offline.
+bool hasBuiltInWakeWordModel(String id) => id == 'jarvis';

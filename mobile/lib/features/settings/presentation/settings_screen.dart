@@ -12,6 +12,8 @@ import '../../../core/widgets/error_banner.dart';
 import '../../../core/widgets/microphone_permission_tile.dart';
 import '../../../core/widgets/section_card.dart';
 import '../../auth/presentation/auth_controller.dart';
+import '../../assistant/presentation/voice_assistant_controller.dart';
+import '../../assistant/presentation/wake_word_status.dart';
 import '../../onboarding/presentation/assistant_profile_controller.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -56,6 +58,7 @@ class SettingsScreen extends StatelessWidget {
     final scheme = theme.colorScheme;
     final auth = context.watch<AuthController>();
     final assistant = context.watch<AssistantProfileController>();
+    final voice = context.watch<VoiceAssistantController>();
     final profile = assistant.profile;
     final user = auth.user;
     final saving = assistant.saving;
@@ -86,13 +89,15 @@ class SettingsScreen extends StatelessWidget {
                   Row(children: [
                     const AssistantOrb(size: 52, animate: false),
                     const SizedBox(width: 14),
-                    Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(profile.displayName, style: theme.textTheme.titleMedium), const SizedBox(height: 2), Text('Wake word: “Hey ${wakeWordLabel(profile.wakeWordProfile)}”', style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant))])),
+                    Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(profile.displayName, style: theme.textTheme.titleMedium), const SizedBox(height: 2), Text('Wake word: “${wakeWordLabel(profile.wakeWordProfile)}”', style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant))])),
                     IconButton(tooltip: 'Edit assistant identity', onPressed: saving ? null : () => _openIdentityEditor(context, profile), icon: const Icon(Icons.edit_outlined)),
                   ]),
                   const Divider(height: 26),
                   SwitchListTile.adaptive(contentPadding: EdgeInsets.zero, title: const Text('Voice input'), subtitle: const Text('Allow speaking to the assistant'), value: profile.voiceEnabled, onChanged: saving ? null : (value) => _update(context, {'voiceEnabled': value})),
                   SwitchListTile.adaptive(contentPadding: EdgeInsets.zero, title: const Text('Spoken replies'), subtitle: const Text('Answer out loud'), value: profile.voiceRepliesEnabled, onChanged: saving || !profile.voiceEnabled ? null : (value) => _update(context, {'voiceRepliesEnabled': value})),
                 ])),
+                const SizedBox(height: 20),
+                _WakeWordCard(profile: profile),
                 const SizedBox(height: 20),
                 const _SectionTitle(title: 'Notifications', subtitle: 'Preferences saved to your account'),
                 const SizedBox(height: 10),
@@ -112,17 +117,17 @@ class SettingsScreen extends StatelessWidget {
               const SizedBox(height: 20),
               const _SectionTitle(title: 'About'),
               const SizedBox(height: 10),
-              SectionCard(child: Column(children: const [
-                _AboutRow(icon: Icons.info_outline_rounded, label: 'Version', value: AppConfig.appVersion),
-                Divider(height: 24),
-                _AboutRow(icon: Icons.graphic_eq_rounded, label: 'Wake-word listening', value: 'Planned'),
-                Divider(height: 24),
-                _AboutRow(icon: Icons.cloud_done_outlined, label: 'Task sync', value: 'Taskflow account'),
+              SectionCard(child: Column(children: [
+                const _AboutRow(icon: Icons.info_outline_rounded, label: 'Version', value: AppConfig.appVersion),
+                const Divider(height: 24),
+                _AboutRow(icon: Icons.graphic_eq_rounded, label: 'Wake-word listening', value: voice.continuous ? 'Listening' : 'Off'),
+                const Divider(height: 24),
+                const _AboutRow(icon: Icons.cloud_done_outlined, label: 'Task sync', value: 'Taskflow account'),
               ])),
               const SizedBox(height: 24),
               OutlinedButton.icon(onPressed: () => _signOut(context), style: OutlinedButton.styleFrom(foregroundColor: scheme.error, side: BorderSide(color: scheme.error.withValues(alpha: 0.5))), icon: const Icon(Icons.logout_rounded), label: const Text('Sign out')),
               const SizedBox(height: 12),
-              Text('Taskflow Mobile · Phase 2 reminders and alarms', style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant), textAlign: TextAlign.center),
+              Text('Taskflow Mobile · Phase 3 voice assistant', style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant), textAlign: TextAlign.center),
             ],
           ),
         ),
@@ -186,6 +191,77 @@ class _SectionTitle extends StatelessWidget {
       Text(title, style: Theme.of(context).textTheme.titleMedium),
       if (subtitle != null) Text(subtitle!, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
     ]);
+  }
+}
+
+class _WakeWordCard extends StatelessWidget {
+  const _WakeWordCard({required this.profile});
+
+  final AssistantProfile profile;
+
+  Future<void> _toggle(
+    BuildContext context,
+    VoiceAssistantController voice,
+    bool enabled,
+  ) async {
+    final started = await voice.setListening(enabled);
+    if (!context.mounted || started || !enabled) return;
+    final message = voice.error;
+    if (message != null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final voice = context.watch<VoiceAssistantController>();
+    final canToggle =
+        profile.voiceEnabled && !voice.provisioning && voice.platformSupported;
+    return SectionCard(
+      padding: const EdgeInsets.fromLTRB(18, 4, 18, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SwitchListTile.adaptive(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Wake-word listening'),
+            subtitle: Text(
+              !profile.voiceEnabled
+                  ? 'Turn on Voice input above first.'
+                  : voice.hasAccessKey
+                  ? 'Runs in a foreground service; detection stays on this device.'
+                  : 'Needs a Picovoice access key at build time. Push-to-talk still works.',
+            ),
+            value: voice.continuous,
+            onChanged: canToggle
+                ? (value) => _toggle(context, voice, value)
+                : null,
+          ),
+          const Divider(height: 18),
+          WakeWordStatusRow(controller: voice),
+          if (voice.lastWakeAt != null) ...[
+            const SizedBox(height: 10),
+            Text(
+              'Last wake word: ${formatTime(voice.lastWakeAt!)}',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+          if (voice.error != null) ...[
+            const SizedBox(height: 10),
+            Text(
+              voice.error!,
+              style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }
 

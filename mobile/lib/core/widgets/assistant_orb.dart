@@ -29,9 +29,22 @@ class _AssistantOrbState extends State<AssistantOrb>
       vsync: this,
       duration: const Duration(milliseconds: 1800),
     );
+    _syncAnimation();
+  }
+
+  @override
+  void didUpdateWidget(covariant AssistantOrb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animate != widget.animate) {
+      _syncAnimation();
+    }
+  }
+
+  void _syncAnimation() {
     if (widget.animate) {
-      _controller.repeat(reverse: true);
+      if (!_controller.isAnimating) _controller.repeat(reverse: true);
     } else {
+      _controller.stop();
       _controller.value = 0.5;
     }
   }

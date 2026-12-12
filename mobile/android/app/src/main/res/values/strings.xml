@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Taskflow</string>
+    <string name="assistant_channel_name">Assistant microphone</string>
+    <string name="assistant_channel_description">Shown while Taskflow is listening for your wake word</string>
+    <string name="assistant_status_channel_name">Assistant status</string>
+    <string name="assistant_status_channel_description">Reminders to resume wake-word listening</string>
+    <string name="assistant_notification_title">Taskflow Assistant</string>
+    <string name="assistant_action_stop">Stop listening</string>
+    <string name="assistant_action_talk">Talk</string>
+    <string name="assistant_preparing">Preparing the assistant…</string>
+    <string name="assistant_listening">Listening for “%1$s”</string>
+    <string name="assistant_listening_command">Listening to your command…</string>
+    <string name="assistant_thinking">Thinking…</string>
+    <string name="assistant_speaking">Speaking…</string>
+    <string name="assistant_boot_title">Resume wake word</string>
+    <string name="assistant_boot_text">Tap to reopen Taskflow and resume listening.</string>
+    <string name="assistant_wake_title">Wake word detected</string>
+    <string name="assistant_wake_text">Open Taskflow to talk to your assistant. Wake word: “%1$s”.</string>
+    <string name="assistant_heard_title">I heard you</string>
+    <string name="assistant_heard_text">Open Taskflow to continue the conversation.</string>
+</resources>

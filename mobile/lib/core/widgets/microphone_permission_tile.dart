@@ -7,7 +7,7 @@ class MicrophonePermissionTile extends StatefulWidget {
   const MicrophonePermissionTile({
     super.key,
     this.description =
-        'Required for wake-word detection and speech capture in Phase 3.',
+        'Required for wake-word detection and spoken commands.',
   });
 
   final String description;

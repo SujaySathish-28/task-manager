@@ -1,3 +1,5 @@
+import '../utils/wake_word_profiles.dart';
+
 class NotificationPreferences {
   const NotificationPreferences({
     this.taskReminders = true,
@@ -71,10 +73,12 @@ class AssistantProfile {
         (json['supportedWakeWords'] as List<dynamic>?)
             ?.map((value) => value.toString())
             .toList(growable: false) ??
-        const ['magnus', 'jarvis', 'nova', 'friday', 'athena'];
+        const ['jarvis'];
     return AssistantProfile(
       displayName: json['displayName']?.toString() ?? 'Magnus',
-      wakeWordProfile: json['wakeWordProfile']?.toString() ?? 'magnus',
+      wakeWordProfile: normalizeWakeWordProfile(
+        json['wakeWordProfile']?.toString(),
+      ),
       supportedWakeWords: wakeWords,
       voiceEnabled: json['voiceEnabled'] as bool? ?? true,
       voiceRepliesEnabled: json['voiceRepliesEnabled'] as bool? ?? true,

@@ -11,7 +11,7 @@ const notificationPreferencesSchema = new mongoose.Schema({
 const assistantProfileSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, unique: true, index: true },
   displayName: { type: String, trim: true, minlength: 2, maxlength: 40, default: 'Magnus' },
-  wakeWordProfile: { type: String, enum: supportedWakeWords, default: 'magnus' },
+  wakeWordProfile: { type: String, enum: supportedWakeWords, default: 'jarvis' },
   voiceEnabled: { type: Boolean, default: true },
   voiceRepliesEnabled: { type: Boolean, default: true },
   voiceLanguage: { type: String, trim: true, maxlength: 20, default: 'en' },

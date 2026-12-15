@@ -1,6 +1,7 @@
 const AssistantProfile = require('../models/AssistantProfile')
 const {
   supportedWakeWords,
+  defaultAssistantProfile,
   defaultNotificationPreferences,
 } = require('../utilities/assistantValidation')
 
@@ -13,12 +14,35 @@ const handleDuplicateInsert = async (error, userId) => {
   return existing
 }
 
-const getProfile = async (userId) => {
+// Older profiles may still store a wake word that is no longer bundled with the
+// app (for example "magnus"). Migrate those documents to the Jarvis model so
+// the mobile app has a matching offline model.
+const normalizeWakeWord = async (profile) => {
+  const fallback = defaultAssistantProfile().wakeWordProfile
+  if (!profile) return profile
+  if (supportedWakeWords.includes(profile.wakeWordProfile)) return profile
   try {
-    return await AssistantProfile.findOneAndUpdate({ userId }, { $setOnInsert: { userId } }, upsertOptions)
-  } catch (error) {
-    return handleDuplicateInsert(error, userId)
+    const migrated = await AssistantProfile.findOneAndUpdate(
+      { _id: profile._id },
+      { $set: { wakeWordProfile: fallback } },
+      { returnDocument: 'after', runValidators: true },
+    )
+    if (migrated) return migrated
+  } catch (_) {
+    // Fall back to a normalized response even if the write fails.
   }
+  profile.wakeWordProfile = fallback
+  return profile
+}
+
+const getProfile = async (userId) => {
+  let profile
+  try {
+    profile = await AssistantProfile.findOneAndUpdate({ userId }, { $setOnInsert: { userId } }, upsertOptions)
+  } catch (error) {
+    profile = await handleDuplicateInsert(error, userId)
+  }
+  return normalizeWakeWord(profile)
 }
 
 const updateProfile = async (userId, fields) => {
@@ -29,11 +53,13 @@ const updateProfile = async (userId, fields) => {
       update[`notificationPreferences.${key}`] = value
     }
   }
+  let profile
   try {
-    return await AssistantProfile.findOneAndUpdate({ userId }, { $set: update, $setOnInsert: { userId } }, upsertOptions)
+    profile = await AssistantProfile.findOneAndUpdate({ userId }, { $set: update, $setOnInsert: { userId } }, upsertOptions)
   } catch (error) {
-    return handleDuplicateInsert(error, userId)
+    profile = await handleDuplicateInsert(error, userId)
   }
+  return normalizeWakeWord(profile)
 }
 
 const publicProfile = (profile) => {
@@ -43,7 +69,9 @@ const publicProfile = (profile) => {
   return {
     id: String(profile._id),
     displayName: profile.displayName,
-    wakeWordProfile: profile.wakeWordProfile,
+    wakeWordProfile: supportedWakeWords.includes(profile.wakeWordProfile)
+      ? profile.wakeWordProfile
+      : defaultAssistantProfile().wakeWordProfile,
     supportedWakeWords: [...supportedWakeWords],
     voiceEnabled: profile.voiceEnabled,
     voiceRepliesEnabled: profile.voiceRepliesEnabled,

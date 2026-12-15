@@ -1,0 +1,37 @@
+Taskflow — on-device wake-word model notices
+===========================================
+
+1. Engine and training pipeline
+   openWakeWord
+   Copyright (c) David Scripka and contributors
+   https://github.com/dscripka/openWakeWord
+   License: Apache License 2.0
+   https://github.com/dscripka/openWakeWord/blob/main/LICENSE
+
+   Taskflow's OpenWakeWordEngine.kt is a minimal streaming adaptation of the
+   openWakeWord pipeline and the following Apache-2.0 Android ports:
+   - https://github.com/msnilsen/openwakeword-android
+   - https://github.com/Re-MENTIA/openwakeword-android-kt
+   Their license texts are available at the URLs above.
+
+2. Bundled model weights
+   The following files were downloaded from the openWakeWord v0.5.1 release:
+   - melspectrogram.onnx
+   - embedding_model.onnx
+   - hey_jarvis_v0.1.onnx
+   https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1
+
+   The pre-trained openWakeWord model weights are distributed under the
+   Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+   license (CC BY-NC-SA 4.0):
+   https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+   Attribution: openWakeWord, David Scripka and contributors.
+   These weights are intended for personal, non-commercial use. Any commercial
+   distribution of Taskflow must independently confirm model licensing or use
+   custom-compatible model weights.
+
+3. ONNX Runtime for Android
+   Copyright (c) Microsoft Corporation
+   https://github.com/microsoft/onnxruntime
+   License: MIT

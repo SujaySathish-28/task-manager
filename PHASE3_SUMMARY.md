@@ -1,5 +1,7 @@
 ## Phase 3 Implementation Summary
 
+> Historical note: the Picovoice Porcupine wake-word engine described below was replaced by bundled openWakeWord “Hey Jarvis” detection. See [WAKEWORD_SUMMARY.md](WAKEWORD_SUMMARY.md) for the current design, configuration, and licensing.
+
 All code for **Phase 3** (configurable wake-word detection, background listening, wake-word interaction, speech-to-text, and ElevenLabs voice responses) is complete and verified.
 
 ### Test Results

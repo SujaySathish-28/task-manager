@@ -160,6 +160,12 @@ async def chat(request: Request, file: UploadFile | None = File(default=None)) -
             "tool": result.pending.tool,
             "description": result.pending.description,
         }
+    device_action = result.device_action
+    if device_action is not None and hasattr(device_action, "to_payload"):
+        device_action = device_action.to_payload()
+    requires_confirmation = pending is not None or bool(
+        isinstance(device_action, dict) and device_action.get("requiresConfirmation")
+    )
     data = {
         "reply": result.reply,
         "language": language,
@@ -167,8 +173,9 @@ async def chat(request: Request, file: UploadFile | None = File(default=None)) -
         "transcript": transcript,
         "actions": result.actions or [],
         "pendingConfirmation": pending,
+        "pendingDeviceAction": device_action,
         "needsClarification": False,
-        "requiresConfirmation": pending is not None,
+        "requiresConfirmation": requires_confirmation,
     }
     return {"success": True, "data": data, "message": result.reply}
 

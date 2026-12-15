@@ -22,6 +22,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from ..config import settings
 from . import task_client
+from .device_actions import (
+    DeviceActionError,
+    device_tool_definitions,
+    execute_device_action,
+    is_device_action,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +112,7 @@ class ToolOutcome:
     action: dict[str, Any] | None = None
     pending: PendingAction | None = None
     summary: str | None = None
+    device_action: Any | None = None
 
 
 _pending_actions: dict[str, PendingAction] = {}
@@ -641,6 +648,7 @@ def tool_definitions() -> list[dict[str, Any]]:
             {"list_name": list_name, "title": item_title},
             ["list_name", "title"],
         ),
+        *device_tool_definitions(),
     ]
 
 
@@ -651,6 +659,27 @@ async def execute_tool(
     allow_pending: bool = True,
 ) -> ToolOutcome:
     """Validate and execute one tool call, returning content for the model."""
+    if is_device_action(name):
+        try:
+            device_action = execute_device_action(name, arguments)
+        except DeviceActionError as exc:
+            return _error(str(exc))
+        return ToolOutcome(
+            content=_json(
+                {
+                    "ok": True,
+                    "status": "queued_on_device",
+                    "action": device_action.action,
+                    "description": device_action.description,
+                    "requires_confirmation": device_action.requires_confirmation,
+                    "message": (
+                        "The Android app will carry this out on the device after your reply. "
+                        "Do not claim it is already completed."
+                    ),
+                }
+            ),
+            device_action=device_action,
+        )
     model = _MODELS.get(name)
     handler = _DISPATCH.get(name)
     if model is None or handler is None:

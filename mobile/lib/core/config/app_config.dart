@@ -25,15 +25,6 @@ class AppConfig {
     defaultValue: 'http://10.0.2.2:8000',
   );
 
-  /// Picovoice access key used by the on-device wake-word engine.
-  ///
-  /// Supplied at build time and never logged. Restrict the key to this
-  /// Android package in the Picovoice Console.
-  static const String porcupineAccessKey = String.fromEnvironment(
-    'PORCUPINE_ACCESS_KEY',
-    defaultValue: '',
-  );
-
   static const Duration requestTimeout = Duration(seconds: 20);
   static const Duration voiceChatTimeout = Duration(seconds: 45);
   static const Duration voiceSpeechTimeout = Duration(seconds: 20);

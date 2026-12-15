@@ -136,10 +136,10 @@ test('task search escaping neutralises regex metacharacters', () => {
 test('assistant profile validation enforces its schema', () => {
   assert.deepEqual(validateAssistantProfileUpdate({
     displayName: '  Nova  ',
-    wakeWordProfile: 'nova',
+    wakeWordProfile: 'jarvis',
     voiceEnabled: false,
     onboardingCompleted: true,
-  }), { displayName: 'Nova', wakeWordProfile: 'nova', voiceEnabled: false, onboardingCompleted: true })
+  }), { displayName: 'Nova', wakeWordProfile: 'jarvis', voiceEnabled: false, onboardingCompleted: true })
 
   assert.deepEqual(validateAssistantProfileUpdate({ notificationPreferences: { alarms: false } }), { notificationPreferences: { alarms: false } })
   assert.throws(() => validateAssistantProfileUpdate({}), /at least one/)
@@ -153,7 +153,7 @@ test('assistant profile validation enforces its schema', () => {
   assert.throws(() => validateAssistantProfileUpdate({ notificationPreferences: { alarms: 'no' } }), /true or false/)
   assert.throws(() => validateAssistantProfileUpdate({ notificationPreferences: { unsupported: true } }), /Unsupported notification/)
   assert.throws(() => validateAssistantProfileUpdate({ unknownField: true }), /Unsupported assistant profile field/)
-  assert.deepEqual(supportedWakeWords, ['magnus', 'jarvis', 'nova', 'friday', 'athena'])
+  assert.deepEqual(supportedWakeWords, ['jarvis'])
 })
 
 test('assistant defaults return a fresh notification preferences object', () => {

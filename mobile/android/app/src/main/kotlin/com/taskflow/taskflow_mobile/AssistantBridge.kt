@@ -99,22 +99,11 @@ internal object AssistantBridge {
                     result.success(WakeWordModelStore.status(context, profileId))
                 }
 
-                "provisionModel" -> provisionModel(context, call, result)
-
                 "startListening" -> {
                     val profileId = call.argument<String>("profileId")
                     val keyword = call.argument<String>("keyword")
-                    val accessKey = call.argument<String>("accessKey")
                     if (profileId.isNullOrBlank() || keyword.isNullOrBlank()) {
                         result.error("invalid_profile", "Choose a wake-word profile first.", null)
-                        return
-                    }
-                    if (accessKey.isNullOrBlank()) {
-                        result.error(
-                            "access_key_missing",
-                            "Wake-word listening needs a Picovoice access key at build time.",
-                            null,
-                        )
                         return
                     }
                     if (!AssistantService.hasMicrophonePermission(context)) {
@@ -127,8 +116,7 @@ internal object AssistantBridge {
                     }
                     val extras = Bundle().apply {
                         putString(AssistantService.EXTRA_PROFILE_ID, profileId)
-                        putString(AssistantService.EXTRA_KEYWORD, keyword.take(64))
-                        putString(AssistantService.EXTRA_ACCESS_KEY, accessKey)
+                        putString(AssistantService.EXTRA_KEYWORD, WakeWordModelStore.KEYWORD)
                         putString(
                             AssistantService.EXTRA_LOCALE,
                             call.argument<String>("locale") ?: "en",
@@ -177,6 +165,20 @@ internal object AssistantBridge {
                     result.success(true)
                 }
 
+                "followUpCapture" -> {
+                    val service = AssistantService.instance
+                    if (service == null) {
+                        result.error(
+                            "service_not_running",
+                            "The assistant is not running. Tap Talk and try again.",
+                            null,
+                        )
+                        return
+                    }
+                    val timeout = call.argument<Int>("timeoutMs")?.toLong()
+                    result.success(service.startFollowUpCapture(timeout))
+                }
+
                 "stopListening" -> {
                     context.getSharedPreferences(
                         AssistantService.PREFS_NAME,
@@ -215,6 +217,7 @@ internal object AssistantBridge {
                 "playAudio" -> {
                     val bytes = call.argument<ByteArray>("bytes")
                     val mimeType = call.argument<String>("mimeType") ?: "audio/mpeg"
+                    val followUp = call.argument<Boolean>("followUp") ?: false
                     if (bytes == null || bytes.isEmpty()) {
                         result.error("invalid_audio", "The spoken reply was empty.", null)
                         return
@@ -232,7 +235,7 @@ internal object AssistantBridge {
                         )
                         return
                     }
-                    result.success(service.playAudio(bytes, mimeType))
+                    result.success(service.playAudio(bytes, mimeType, followUp))
                 }
 
                 "stopAudio" -> {
@@ -240,73 +243,48 @@ internal object AssistantBridge {
                     result.success(true)
                 }
 
+                "openApplication" -> {
+                    val appName = call.argument<String>("appName").orEmpty()
+                    result.success(DeviceActions.openApplication(context, appName))
+                }
+
+                "findUninstallableApplication" -> {
+                    val appName = call.argument<String>("appName").orEmpty()
+                    result.success(
+                        DeviceActions.findUninstallableApplication(context, appName),
+                    )
+                }
+
+                "requestUninstall" -> {
+                    val packageName = call.argument<String>("packageName").orEmpty()
+                    result.success(DeviceActions.requestUninstall(context, packageName))
+                }
+
+                "searchContacts" -> {
+                    val query = call.argument<String>("query").orEmpty()
+                    result.success(DeviceActions.searchContacts(context, query))
+                }
+
+                "dialNumber" -> {
+                    val number = call.argument<String>("number").orEmpty()
+                    result.success(DeviceActions.dialNumber(context, number))
+                }
+
+                "openSystemSetting" -> {
+                    val setting = call.argument<String>("setting").orEmpty()
+                    result.success(DeviceActions.openSystemSetting(context, setting))
+                }
+
                 else -> result.notImplemented()
             }
+        } catch (error: DeviceActions.DeviceActionException) {
+            result.error(error.code, error.message, null)
         } catch (error: Exception) {
             result.error(
                 "assistant_error",
                 "The assistant could not complete that action.",
                 null,
             )
-        }
-    }
-
-    private fun provisionModel(
-        context: Context,
-        call: MethodCall,
-        result: MethodChannel.Result,
-    ) {
-        val profileId = call.argument<String>("profileId")
-        val keyword = call.argument<String>("keyword")
-        val accessKey = call.argument<String>("accessKey")
-        if (profileId.isNullOrBlank() || keyword.isNullOrBlank()) {
-            result.error("invalid_profile", "Choose a wake-word profile first.", null)
-            return
-        }
-        worker.execute {
-            try {
-                val model = WakeWordModelStore.resolve(
-                    context,
-                    profileId,
-                    keyword,
-                    accessKey.orEmpty(),
-                ) { status, message ->
-                    sendEvent(
-                        mapOf(
-                            "type" to "model",
-                            "profileId" to profileId,
-                            "status" to status,
-                            "message" to message,
-                        ),
-                    )
-                }
-                mainHandler.post {
-                    val status = WakeWordModelStore.status(context, profileId).toMutableMap()
-                    status["profileId"] = profileId
-                    status["builtIn"] = model.builtIn
-                    result.success(status)
-                }
-            } catch (error: WakeWordModelStore.ProvisioningException) {
-                sendEvent(
-                    mapOf(
-                        "type" to "model",
-                        "profileId" to profileId,
-                        "status" to "failed",
-                        "message" to error.message,
-                    ),
-                )
-                mainHandler.post {
-                    result.error(error.code, error.message, null)
-                }
-            } catch (error: Exception) {
-                mainHandler.post {
-                    result.error(
-                        "provisioning_failed",
-                        "Could not prepare this wake word. Try again.",
-                        null,
-                    )
-                }
-            }
         }
     }
 }

@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../../../core/utils/wake_word_profiles.dart';
 import '../../../core/widgets/app_backdrop.dart';
 import '../../../core/widgets/assistant_orb.dart';
+import '../../../core/widgets/contacts_permission_tile.dart';
 import '../../../core/widgets/error_banner.dart';
 import '../../../core/widgets/microphone_permission_tile.dart';
 import '../../../core/widgets/section_card.dart';
@@ -70,9 +71,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
     if (!mounted || started || !enabled) return;
     final message = controller.error;
     if (message != null) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message)));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
     }
   }
 
@@ -83,7 +83,9 @@ class _AssistantScreenState extends State<AssistantScreen> {
     final profile = context.watch<AssistantProfileController>().profile;
     final controller = context.watch<VoiceAssistantController>();
     final displayName = profile?.displayName ?? controller.displayName;
-    final keyword = wakeWordLabel(profile?.wakeWordProfile ?? controller.keyword);
+    final keyword = wakeWordLabel(
+      profile?.wakeWordProfile ?? controller.keyword,
+    );
     final phase = controller.phase;
 
     final turnCount = controller.turns.length;
@@ -110,8 +112,7 @@ class _AssistantScreenState extends State<AssistantScreen> {
         : stopCurrent
         ? Icons.stop_rounded
         : Icons.mic_rounded;
-    final actionEnabled =
-        !starting && !controller.provisioning && !controller.sending;
+    final actionEnabled = !starting && !controller.sending;
 
     return Scaffold(
       backgroundColor: Colors.transparent,
@@ -236,16 +237,13 @@ class _AssistantScreenState extends State<AssistantScreen> {
                     SwitchListTile.adaptive(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Wake-word listening'),
-                      subtitle: Text(
-                        controller.hasAccessKey
-                            ? 'Always-on listening runs in a foreground service. '
-                                  'Audio is processed on-device and never uploaded.'
-                            : 'Add PORCUPINE_ACCESS_KEY at build time to enable '
-                                  'on-device wake words. Push-to-talk still works.',
+                      subtitle: const Text(
+                        'Always-on listening runs in a foreground service. '
+                        '“Hey Jarvis” is detected fully on-device and audio is '
+                        'never uploaded.',
                       ),
                       value: controller.continuous,
-                      onChanged:
-                          controller.provisioning || !controller.platformSupported
+                      onChanged: !controller.platformSupported
                           ? null
                           : (value) => _toggleListening(controller, value),
                     ),
@@ -268,6 +266,20 @@ class _AssistantScreenState extends State<AssistantScreen> {
                 _PendingConfirmationCard(
                   controller: controller,
                   pending: controller.pendingConfirmation!,
+                ),
+              ],
+              if (controller.deviceConfirmation != null) ...[
+                const SizedBox(height: 16),
+                _DeviceConfirmationCard(
+                  controller: controller,
+                  pending: controller.deviceConfirmation!,
+                ),
+              ],
+              if (controller.contactChoices != null) ...[
+                const SizedBox(height: 16),
+                _ContactChoicesCard(
+                  controller: controller,
+                  choices: controller.contactChoices!,
                 ),
               ],
               const SizedBox(height: 20),
@@ -297,7 +309,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
                         padding: const EdgeInsets.symmetric(vertical: 18),
                         child: Text(
                           'Say “$keyword”, tap Talk now, or type a command. '
-                          'Try “What are my priorities today?”',
+                          'Try “What are my priorities today?”, “Open YouTube”, '
+                          'or “Call Mom”.',
                           style: theme.textTheme.bodyMedium?.copyWith(
                             color: scheme.onSurfaceVariant,
                             height: 1.5,
@@ -393,6 +406,8 @@ class _AssistantScreenState extends State<AssistantScreen> {
                     'Required for wake words and speech capture. You can '
                     'revoke it at any time in Android Settings.',
               ),
+              const SizedBox(height: 12),
+              const ContactsPermissionTile(),
             ],
           ),
         ),
@@ -421,10 +436,7 @@ class _StatusChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final (label, color) = switch (phase) {
-      VoiceAssistantPhase.off => (
-        'NOT LISTENING',
-        scheme.onSurfaceVariant,
-      ),
+      VoiceAssistantPhase.off => ('NOT LISTENING', scheme.onSurfaceVariant),
       VoiceAssistantPhase.starting => ('STARTING', scheme.primary),
       VoiceAssistantPhase.listening => ('LISTENING', scheme.primary),
       VoiceAssistantPhase.capturing => ('LISTENING TO YOU', scheme.tertiary),
@@ -513,13 +525,172 @@ class _PendingConfirmationCard extends StatelessWidget {
               const SizedBox(width: 10),
               Expanded(
                 child: OutlinedButton(
-                  onPressed: controller.busy
-                      ? null
-                      : controller.dismissPending,
+                  onPressed: controller.busy ? null : controller.dismissPending,
                   child: const Text('Not now'),
                 ),
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DeviceConfirmationCard extends StatelessWidget {
+  const _DeviceConfirmationCard({
+    required this.controller,
+    required this.pending,
+  });
+
+  final VoiceAssistantController controller;
+  final PendingDeviceConfirmation pending;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isCall = pending.kind == DeviceConfirmationKind.call;
+    return SectionCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                isCall
+                    ? Icons.phone_in_talk_rounded
+                    : Icons.delete_outline_rounded,
+                color: scheme.tertiary,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  pending.title,
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            pending.description,
+            style: theme.textTheme.bodyMedium?.copyWith(height: 1.4),
+          ),
+          if (!isCall) ...[
+            const SizedBox(height: 6),
+            Text(
+              'Android’s own confirmation dialog will appear next. The app '
+              'is not removed silently.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton(
+                  onPressed: controller.busy
+                      ? null
+                      : () => controller.confirmDeviceConfirmation(),
+                  child: Text(isCall ? 'Open dialer' : 'Continue'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: controller.busy
+                      ? null
+                      : controller.dismissDeviceConfirmation,
+                  child: const Text('Not now'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ContactChoicesCard extends StatelessWidget {
+  const _ContactChoicesCard({required this.controller, required this.choices});
+
+  final VoiceAssistantController controller;
+  final ContactChoices choices;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return SectionCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.contacts_rounded, color: scheme.primary),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  choices.forCalling
+                      ? 'Choose a contact to call'
+                      : 'Matching contacts',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            choices.forCalling
+                ? 'Multiple contacts matched “${choices.query}”. Pick one to '
+                      'continue to call confirmation.'
+                : 'Contacts matching “${choices.query}”.',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 8),
+          for (final contact in choices.contacts)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              leading: CircleAvatar(
+                backgroundColor: scheme.primaryContainer,
+                foregroundColor: scheme.onPrimaryContainer,
+                child: Text(
+                  contact.name.trim().isEmpty
+                      ? '?'
+                      : contact.name.trim().substring(0, 1).toUpperCase(),
+                ),
+              ),
+              title: Text(contact.name),
+              subtitle: Text(
+                [
+                  contact.number,
+                  if (contact.label.isNotEmpty) contact.label,
+                ].join(' · '),
+              ),
+              trailing: choices.forCalling
+                  ? Icon(Icons.chevron_right_rounded, color: scheme.primary)
+                  : null,
+              onTap: choices.forCalling
+                  ? () => controller.selectContactForCall(contact)
+                  : null,
+            ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: controller.dismissContactChoices,
+              child: const Text('Close'),
+            ),
           ),
         ],
       ),
@@ -561,10 +732,8 @@ class _TurnBubble extends StatelessWidget {
         ),
         child: Text(
           text,
-          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-            color: foreground,
-            height: 1.4,
-          ),
+          style: Theme.of(context).textTheme.bodyMedium
+              ?.copyWith(color: foreground, height: 1.4),
         ),
       ),
     );
@@ -597,9 +766,8 @@ class _NoticeBar extends StatelessWidget {
           Expanded(
             child: Text(
               message,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: scheme.onSecondaryContainer,
-              ),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: scheme.onSecondaryContainer),
             ),
           ),
           IconButton(

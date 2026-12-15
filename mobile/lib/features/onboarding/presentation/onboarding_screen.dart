@@ -37,7 +37,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     final profile = widget.profile;
     _nameController = TextEditingController(text: profile.displayName);
     _pageController = PageController();
-    _wakeWordProfile = profile.wakeWordProfile;
+    _wakeWordProfile = normalizeWakeWordProfile(profile.wakeWordProfile);
     _voiceEnabled = profile.voiceEnabled;
     _voiceRepliesEnabled = profile.voiceRepliesEnabled;
     _notificationPreferences = profile.notificationPreferences;
@@ -358,11 +358,11 @@ class _IdentityStep extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 26),
-          Text('Wake-word profile', style: theme.textTheme.titleMedium),
+          Text('Wake word', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
           Text(
-            'The spoken wake word needs a matching detection model. It is '
-            'separate from the display name.',
+            'The spoken wake word uses the openWakeWord model bundled with the '
+            'app. It is separate from the assistant’s display name.',
             style: theme.textTheme.bodyMedium?.copyWith(
               color: scheme.onSurfaceVariant,
             ),
@@ -395,11 +395,9 @@ class _IdentityStep extends StatelessWidget {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    hasBuiltInWakeWordModel(wakeWordProfile)
-                        ? 'This keyword ships with the on-device engine. '
-                              'Listening stays off until you enable it after setup.'
-                        : 'This keyword is prepared once on this device, then '
-                              'detected offline. Listening stays off until you enable it.',
+                    '“Hey Jarvis” ships with the on-device openWakeWord engine '
+                    'and needs no key or download. Listening stays off until '
+                    'you enable it after setup.',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: scheme.onSecondaryContainer,
                     ),

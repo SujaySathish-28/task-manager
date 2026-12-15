@@ -47,7 +47,7 @@ kotlin {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
-    implementation("ai.picovoice:porcupine-android:4.0.2")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 }
 
 flutter {

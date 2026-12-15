@@ -5,20 +5,16 @@ class WakeWordProfileOption {
   final String label;
 }
 
-/// Wake-word profiles that can be provisioned in Phase 3.
+/// Wake-word profiles supported by the app.
 ///
-/// A display name is only a label. The actual spoken keyword must have a
-/// matching detection model; this list is the source of truth for both the
-/// backend and the app until custom keyword training is available.
+/// openWakeWord ships a pre-trained "Hey Jarvis" model, so Jarvis is the only
+/// wake word available for now. The model is bundled with the app and runs
+/// entirely on-device without an access key or download.
 const List<WakeWordProfileOption> wakeWordProfiles = [
-  WakeWordProfileOption(id: 'magnus', label: 'Magnus'),
-  WakeWordProfileOption(id: 'jarvis', label: 'Jarvis'),
-  WakeWordProfileOption(id: 'nova', label: 'Nova'),
-  WakeWordProfileOption(id: 'friday', label: 'Friday'),
-  WakeWordProfileOption(id: 'athena', label: 'Athena'),
+  WakeWordProfileOption(id: 'jarvis', label: 'Hey Jarvis'),
 ];
 
-const String defaultWakeWordProfile = 'magnus';
+const String defaultWakeWordProfile = 'jarvis';
 
 const List<String> suggestedAssistantNames = [
   'Magnus',
@@ -28,11 +24,17 @@ const List<String> suggestedAssistantNames = [
   'Athena',
 ];
 
+String normalizeWakeWordProfile(String? id) {
+  final normalized = (id ?? '').trim().toLowerCase();
+  return isSupportedWakeWord(normalized) ? normalized : defaultWakeWordProfile;
+}
+
 String wakeWordLabel(String id) {
+  final normalized = normalizeWakeWordProfile(id);
   for (final profile in wakeWordProfiles) {
-    if (profile.id == id) return profile.label;
+    if (profile.id == normalized) return profile.label;
   }
-  return id.isEmpty ? 'Magnus' : id;
+  return 'Hey Jarvis';
 }
 
 bool isSuggestedAssistantName(String name) {
@@ -46,8 +48,5 @@ bool isSupportedWakeWord(String id) {
   return wakeWordProfiles.any((profile) => profile.id == id);
 }
 
-/// Whether the profile can use a Porcupine keyword that ships with the SDK.
-///
-/// `jarvis` needs no training. The other profiles need a custom `.ppn` model,
-/// provisioned once and then detected fully offline.
-bool hasBuiltInWakeWordModel(String id) => id == 'jarvis';
+/// Whether the profile has a wake-word model bundled with the app.
+bool hasBuiltInWakeWordModel(String id) => isSupportedWakeWord(id);

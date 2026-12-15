@@ -9,14 +9,14 @@ import 'package:taskflow_mobile/features/assistant/data/voice_platform.dart';
 import 'package:taskflow_mobile/features/assistant/presentation/voice_assistant_controller.dart';
 
 AssistantProfile buildProfile({
-  String wakeWordProfile = 'magnus',
+  String wakeWordProfile = 'jarvis',
   bool voiceEnabled = true,
   bool voiceRepliesEnabled = true,
 }) {
   return AssistantProfile(
     displayName: 'Magnus',
     wakeWordProfile: wakeWordProfile,
-    supportedWakeWords: const ['magnus', 'jarvis', 'nova', 'friday', 'athena'],
+    supportedWakeWords: const ['jarvis'],
     voiceEnabled: voiceEnabled,
     voiceRepliesEnabled: voiceRepliesEnabled,
     voiceLanguage: 'en',
@@ -31,10 +31,23 @@ class FakeVoicePlatform implements VoicePlatform {
 
   final List<String> calls = [];
   final List<Uint8List> playedAudio = [];
+  final List<bool> followUps = [];
+  final List<String> contactQueries = [];
+  final List<String> dialedNumbers = [];
+  final List<String> uninstalledPackages = [];
+  final List<String> openedSettings = [];
+  List<ContactCandidate> contacts = const [];
+  DeviceAppInfo? uninstallApp;
+  VoicePlatformException? openApplicationError;
+  VoicePlatformException? uninstallLookupError;
+  VoicePlatformException? contactsSearchError;
+  VoicePlatformException? dialError;
+  VoicePlatformException? uninstallRequestError;
+  VoicePlatformException? settingError;
   VoiceRuntimeState state = VoiceRuntimeState.off;
   WakeWordModelState model = const WakeWordModelState(
-    status: WakeWordModelStatus.ready,
-    kind: 'custom',
+    status: WakeWordModelStatus.builtIn,
+    kind: 'bundled',
     message: 'Ready.',
   );
   bool throwOnPlayback = false;
@@ -52,8 +65,8 @@ class FakeVoicePlatform implements VoicePlatform {
     return VoicePlatformSnapshot(
       state: state,
       continuous: state == VoiceRuntimeState.listening,
-      profileId: 'magnus',
-      keyword: 'Magnus',
+      profileId: 'jarvis',
+      keyword: 'Hey Jarvis',
       microphoneGranted: true,
       speechRecognitionAvailable: true,
       enabledPreference: false,
@@ -61,32 +74,8 @@ class FakeVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<WakeWordModelState> getModelStatus({
-    required String profileId,
-    required String keyword,
-  }) async {
+  Future<WakeWordModelState> getModelStatus({required String profileId}) async {
     calls.add('getModelStatus');
-    return model;
-  }
-
-  @override
-  Future<WakeWordModelState> provisionModel({
-    required String profileId,
-    required String keyword,
-    required String accessKey,
-  }) async {
-    calls.add('provisionModel');
-    if (model.status == WakeWordModelStatus.failed) {
-      throw VoicePlatformException(
-        'access_key_rejected',
-        model.message ?? 'Rejected.',
-      );
-    }
-    model = const WakeWordModelState(
-      status: WakeWordModelStatus.ready,
-      kind: 'custom',
-      message: 'Ready.',
-    );
     return model;
   }
 
@@ -94,7 +83,6 @@ class FakeVoicePlatform implements VoicePlatform {
   Future<void> startListening({
     required String profileId,
     required String keyword,
-    required String accessKey,
     required String locale,
     required Duration captureTimeout,
     double sensitivity = 0.5,
@@ -114,6 +102,11 @@ class FakeVoicePlatform implements VoicePlatform {
     required Duration captureTimeout,
   }) async {
     calls.add('startCapture');
+  }
+
+  @override
+  Future<void> startFollowUpCapture({required Duration captureTimeout}) async {
+    calls.add('startFollowUpCapture');
   }
 
   @override
@@ -143,8 +136,13 @@ class FakeVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<void> playAudio(Uint8List bytes, String mimeType) async {
+  Future<void> playAudio(
+    Uint8List bytes,
+    String mimeType, {
+    bool followUp = false,
+  }) async {
     calls.add('playAudio');
+    followUps.add(followUp);
     if (throwOnPlayback) {
       throw const VoicePlatformException(
         'service_not_running',
@@ -157,6 +155,56 @@ class FakeVoicePlatform implements VoicePlatform {
   @override
   Future<void> stopAudio() async {
     calls.add('stopAudio');
+  }
+
+  @override
+  Future<DeviceAppInfo> openApplication(String appName) async {
+    calls.add('openApplication');
+    if (openApplicationError != null) throw openApplicationError!;
+    return DeviceAppInfo(
+      packageName: 'com.example.${appName.toLowerCase()}',
+      label: appName,
+    );
+  }
+
+  @override
+  Future<DeviceAppInfo> findUninstallableApplication(String appName) async {
+    calls.add('findUninstallableApplication');
+    if (uninstallLookupError != null) throw uninstallLookupError!;
+    return uninstallApp ??
+        DeviceAppInfo(
+          packageName: 'com.example.${appName.toLowerCase()}',
+          label: appName,
+        );
+  }
+
+  @override
+  Future<void> requestUninstall(String packageName) async {
+    calls.add('requestUninstall');
+    if (uninstallRequestError != null) throw uninstallRequestError!;
+    uninstalledPackages.add(packageName);
+  }
+
+  @override
+  Future<List<ContactCandidate>> searchContacts(String query) async {
+    calls.add('searchContacts');
+    contactQueries.add(query);
+    if (contactsSearchError != null) throw contactsSearchError!;
+    return contacts;
+  }
+
+  @override
+  Future<void> dialNumber(String number) async {
+    calls.add('dialNumber');
+    if (dialError != null) throw dialError!;
+    dialedNumbers.add(number);
+  }
+
+  @override
+  Future<void> openSystemSetting(String setting) async {
+    calls.add('openSystemSetting');
+    if (settingError != null) throw settingError!;
+    openedSettings.add(setting);
   }
 }
 
@@ -201,7 +249,9 @@ class FakeVoiceApi implements VoiceApi {
 
 class FakeVoicePermissions implements VoicePermissions {
   bool granted = true;
+  bool contactsGranted = true;
   int microphoneRequests = 0;
+  int contactRequests = 0;
 
   @override
   Future<bool> ensureMicrophone() async {
@@ -211,6 +261,12 @@ class FakeVoicePermissions implements VoicePermissions {
 
   @override
   Future<bool> microphoneGranted() async => granted;
+
+  @override
+  Future<bool> ensureContacts() async {
+    contactRequests++;
+    return contactsGranted;
+  }
 
   @override
   Future<bool> ensureNotifications() async => true;
@@ -240,7 +296,6 @@ void main() {
         api: api,
         permissions: permissions,
         timezoneService: FakeTimezoneService(),
-        porcupineAccessKey: 'test-key',
       );
       addTearDown(() async {
         controller.dispose();
@@ -258,42 +313,81 @@ void main() {
       expect(controller.phase, VoiceAssistantPhase.off);
     });
 
-    test('push-to-talk sends the transcript and requests a spoken reply',
-        () async {
-      controller.updateProfile(buildProfile());
-      await controller.initialize();
+    test(
+      'push-to-talk sends the transcript and requests a spoken reply',
+      () async {
+        controller.updateProfile(buildProfile());
+        await controller.initialize();
 
-      final started = await controller.pushToTalk();
-      expect(started, isTrue);
-      expect(platform.calls, contains('startCapture'));
+        final started = await controller.pushToTalk();
+        expect(started, isTrue);
+        expect(platform.calls, contains('startCapture'));
 
-      platform.emit(const VoiceTranscriptEvent('What is due today?'));
-      await pumpEventQueue();
+        platform.emit(const VoiceTranscriptEvent('What is due today?'));
+        await pumpEventQueue();
 
-      expect(api.chatCalls, hasLength(1));
-      expect(api.chatCalls.single.transcript, 'What is due today?');
-      expect(controller.turns, hasLength(2));
-      expect(controller.turns.first.text, 'What is due today?');
-      expect(controller.turns.last.text, 'Done.');
-      expect(api.spokenTexts, ['Done.']);
-      expect(platform.playedAudio, hasLength(1));
-      expect(controller.error, isNull);
-    });
+        expect(api.chatCalls, hasLength(1));
+        expect(api.chatCalls.single.transcript, 'What is due today?');
+        expect(controller.turns, hasLength(2));
+        expect(controller.turns.first.text, 'What is due today?');
+        expect(controller.turns.last.text, 'Done.');
+        expect(api.spokenTexts, ['Done.']);
+        expect(platform.playedAudio, hasLength(1));
+        expect(platform.followUps, [false]);
+        expect(controller.error, isNull);
+      },
+    );
 
-    test('skips synthesis and finishes the turn when replies are disabled',
-        () async {
+    test(
+      'asks the native service to reopen the mic after a question',
+      () async {
+        api.chatResult = const VoiceChatResult(
+          reply: 'What priority and due date should it have?',
+        );
+        controller.updateProfile(buildProfile());
+        await controller.initialize();
+
+        await controller.pushToTalk();
+        platform.emit(const VoiceTranscriptEvent('Create a task called study'));
+        await pumpEventQueue();
+
+        expect(api.chatCalls, hasLength(1));
+        expect(api.spokenTexts, ['What priority and due date should it have?']);
+        expect(platform.followUps, [true]);
+      },
+    );
+
+    test('reopens the mic for a question when replies are muted', () async {
+      api.chatResult = const VoiceChatResult(
+        reply: 'What priority and due date should it have?',
+      );
       controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
       await controller.initialize();
 
       await controller.pushToTalk();
-      platform.emit(const VoiceTranscriptEvent('Show my tasks'));
+      platform.emit(const VoiceTranscriptEvent('Create a task called study'));
       await pumpEventQueue();
 
-      expect(api.chatCalls, hasLength(1));
-      expect(api.spokenTexts, isEmpty);
-      expect(platform.calls, contains('finishTurn'));
+      expect(platform.calls, contains('startFollowUpCapture'));
       expect(platform.calls, isNot(contains('playAudio')));
     });
+
+    test(
+      'skips synthesis and finishes the turn when replies are disabled',
+      () async {
+        controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+        await controller.initialize();
+
+        await controller.pushToTalk();
+        platform.emit(const VoiceTranscriptEvent('Show my tasks'));
+        await pumpEventQueue();
+
+        expect(api.chatCalls, hasLength(1));
+        expect(api.spokenTexts, isEmpty);
+        expect(platform.calls, contains('finishTurn'));
+        expect(platform.calls, isNot(contains('playAudio')));
+      },
+    );
 
     test('surfaces a pending confirmation and confirms it', () async {
       const pending = PendingVoiceConfirmation(
@@ -319,14 +413,10 @@ void main() {
       expect(controller.error, isNull);
     });
 
-    test('enableListening refuses to start without an access key', () async {
-      controller.dispose();
-      controller = VoiceAssistantController(
-        platform: platform,
-        api: api,
-        permissions: permissions,
-        timezoneService: FakeTimezoneService(),
-        porcupineAccessKey: '',
+    test('enableListening reports an unavailable bundled model', () async {
+      platform.model = const WakeWordModelState(
+        status: WakeWordModelStatus.unavailable,
+        message: 'The bundled wake-word model is missing.',
       );
       controller.updateProfile(buildProfile());
       await controller.initialize();
@@ -334,51 +424,55 @@ void main() {
       final started = await controller.enableListening();
 
       expect(started, isFalse);
-      expect(controller.error, contains('Picovoice access key'));
+      expect(controller.error, contains('bundled wake-word model'));
+      expect(platform.calls, contains('getModelStatus'));
       expect(platform.calls, isNot(contains('startListening')));
     });
 
-    test('enableListening starts native wake-word detection when ready',
-        () async {
-      controller.updateProfile(buildProfile(wakeWordProfile: 'jarvis'));
+    test('enableListening starts the built-in wake-word engine', () async {
+      controller.updateProfile(buildProfile());
       await controller.initialize();
 
       final started = await controller.enableListening();
 
       expect(started, isTrue);
       expect(controller.continuous, isTrue);
+      expect(controller.keyword, 'Hey Jarvis');
+      expect(controller.modelStatus.status, WakeWordModelStatus.builtIn);
       expect(platform.calls, contains('startListening'));
       expect(permissions.microphoneRequests, 1);
     });
 
-    test('reports a rejected access key during model provisioning', () async {
-      platform.model = const WakeWordModelState(
-        status: WakeWordModelStatus.failed,
-        message: 'Picovoice rejected the access key.',
-      );
-      controller.updateProfile(buildProfile());
-      await controller.initialize();
+    test(
+      'legacy wake-word profiles fall back to the bundled Jarvis model',
+      () async {
+        controller.updateProfile(buildProfile(wakeWordProfile: 'athena'));
+        await controller.initialize();
 
-      final prepared = await controller.provisionWakeWord();
+        final started = await controller.enableListening();
 
-      expect(prepared, isFalse);
-      expect(controller.modelStatus.status, WakeWordModelStatus.failed);
-      expect(controller.error, 'Picovoice rejected the access key.');
-    });
+        expect(started, isTrue);
+        expect(controller.keyword, 'Hey Jarvis');
+        expect(controller.modelStatus.status, WakeWordModelStatus.builtIn);
+        expect(platform.calls, contains('startListening'));
+      },
+    );
 
-    test('typed commands still work when native playback is unavailable',
-        () async {
-      platform.throwOnPlayback = true;
-      controller.updateProfile(buildProfile());
-      await controller.initialize();
+    test(
+      'typed commands still work when native playback is unavailable',
+      () async {
+        platform.throwOnPlayback = true;
+        controller.updateProfile(buildProfile());
+        await controller.initialize();
 
-      await controller.sendTextCommand('Hello');
+        await controller.sendTextCommand('Hello');
 
-      expect(api.chatCalls, hasLength(1));
-      expect(controller.turns, hasLength(2));
-      expect(controller.error, isNull);
-      expect(platform.calls, contains('finishTurn'));
-    });
+        expect(api.chatCalls, hasLength(1));
+        expect(controller.turns, hasLength(2));
+        expect(controller.error, isNull);
+        expect(platform.calls, contains('finishTurn'));
+      },
+    );
 
     test('transcript history is sent with the next turn', () async {
       controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
@@ -414,12 +508,338 @@ void main() {
         api: localApi,
         permissions: permissions,
         timezoneService: FakeTimezoneService(),
-        porcupineAccessKey: 'test-key',
       );
 
       localController.dispose();
 
       expect(localApi.closed, isTrue);
+    });
+
+    test(
+      'open_application executes on device and speaks the native result',
+      () async {
+        controller.updateProfile(buildProfile());
+        await controller.initialize();
+        api.chatResult = const VoiceChatResult(
+          reply: 'Opening it.',
+          pendingDeviceAction: PendingDeviceAction(
+            id: 'device-1',
+            action: 'open_application',
+            arguments: {'app_name': 'YouTube'},
+            description: 'Open YouTube.',
+          ),
+        );
+
+        await controller.sendTextCommand('Open YouTube');
+
+        expect(platform.calls, contains('openApplication'));
+        expect(controller.turns.last.text, 'Opening YouTube.');
+        expect(api.spokenTexts, contains('Opening YouTube.'));
+        expect(controller.error, isNull);
+      },
+    );
+
+    test('open_application reports a missing app conversationally', () async {
+      platform.openApplicationError = const VoicePlatformException(
+        'app_not_found',
+        'I couldn\'t find an app named "FakeApp" on this device.',
+      );
+      controller.updateProfile(buildProfile());
+      await controller.initialize();
+      api.chatResult = const VoiceChatResult(
+        reply: 'Opening it.',
+        pendingDeviceAction: PendingDeviceAction(
+          id: 'device-1',
+          action: 'open_application',
+          arguments: {'app_name': 'FakeApp'},
+          description: 'Open FakeApp.',
+        ),
+      );
+
+      await controller.sendTextCommand('Open FakeApp');
+
+      expect(controller.turns.last.text, contains('couldn\'t find an app'));
+      expect(controller.error, isNull);
+    });
+
+    test('open_system_setting opens an allowlisted settings screen', () async {
+      controller.updateProfile(buildProfile());
+      await controller.initialize();
+      api.chatResult = const VoiceChatResult(
+        reply: 'Opening Wi-Fi.',
+        pendingDeviceAction: PendingDeviceAction(
+          id: 'device-setting',
+          action: 'open_system_setting',
+          arguments: {'setting': 'wifi'},
+          description: 'Open Wi-Fi settings.',
+        ),
+      );
+
+      await controller.sendTextCommand('Open Wi-Fi settings');
+
+      expect(platform.openedSettings, ['wifi']);
+      expect(controller.turns.last.text, 'Opening Wi-Fi settings.');
+    });
+
+    test(
+      'initiate_call asks for confirmation before opening the dialer',
+      () async {
+        platform.contacts = const [
+          ContactCandidate(
+            contactId: '1',
+            name: 'Mom',
+            number: '+91 98765 43210',
+            label: 'Mobile',
+          ),
+        ];
+        controller.updateProfile(buildProfile());
+        await controller.initialize();
+        api.chatResult = const VoiceChatResult(
+          reply: 'Finding Mom.',
+          pendingDeviceAction: PendingDeviceAction(
+            id: 'device-call',
+            action: 'initiate_call',
+            arguments: {'contact_name': 'Mom'},
+            description: 'Find Mom and prepare a call.',
+            requiresConfirmation: true,
+          ),
+        );
+
+        await controller.sendTextCommand('Call Mom');
+
+        expect(platform.contactQueries, ['Mom']);
+        expect(platform.dialedNumbers, isEmpty);
+        expect(
+          controller.deviceConfirmation?.kind,
+          DeviceConfirmationKind.call,
+        );
+        expect(controller.deviceConfirmation?.phoneNumber, '+91 98765 43210');
+        expect(
+          controller.turns.last.text,
+          contains('Should I open the dialer?'),
+        );
+
+        await controller.confirmDeviceConfirmation();
+
+        expect(platform.dialedNumbers, ['+91 98765 43210']);
+        expect(controller.deviceConfirmation, isNull);
+        expect(controller.turns.last.text, 'Opening the dialer for Mom.');
+      },
+    );
+
+    test(
+      'duplicate contact names are resolved before call confirmation',
+      () async {
+        platform.contacts = const [
+          ContactCandidate(contactId: '1', name: 'Mom', number: '1111111111'),
+          ContactCandidate(contactId: '2', name: 'Mom', number: '2222222222'),
+        ];
+        controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+        await controller.initialize();
+        api.chatResult = const VoiceChatResult(
+          reply: 'Finding Mom.',
+          pendingDeviceAction: PendingDeviceAction(
+            id: 'device-call',
+            action: 'initiate_call',
+            arguments: {'contact_name': 'Mom'},
+            description: 'Find Mom and prepare a call.',
+            requiresConfirmation: true,
+          ),
+        );
+
+        await controller.sendTextCommand('Call Mom');
+
+        expect(controller.deviceConfirmation, isNull);
+        expect(controller.contactChoices?.forCalling, isTrue);
+        expect(controller.contactChoices?.contacts, hasLength(2));
+        expect(
+          controller.turns.last.text,
+          contains('Which one should I call?'),
+        );
+
+        controller.selectContactForCall(platform.contacts[1]);
+
+        expect(controller.contactChoices, isNull);
+        expect(controller.deviceConfirmation?.phoneNumber, '2222222222');
+
+        await controller.confirmDeviceConfirmation();
+
+        expect(platform.dialedNumbers, ['2222222222']);
+      },
+    );
+
+    test(
+      'contacts permission is requested and denied calls do not search',
+      () async {
+        permissions.contactsGranted = false;
+        controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+        await controller.initialize();
+        api.chatResult = const VoiceChatResult(
+          reply: 'Finding Mom.',
+          pendingDeviceAction: PendingDeviceAction(
+            id: 'device-call',
+            action: 'initiate_call',
+            arguments: {'contact_name': 'Mom'},
+            description: 'Find Mom and prepare a call.',
+            requiresConfirmation: true,
+          ),
+        );
+
+        await controller.sendTextCommand('Call Mom');
+
+        expect(permissions.contactRequests, 1);
+        expect(platform.calls, isNot(contains('searchContacts')));
+        expect(controller.deviceConfirmation, isNull);
+        expect(controller.turns.last.text, contains('Contacts permission'));
+      },
+    );
+
+    test('missing contact is reported without opening the dialer', () async {
+      platform.contacts = const [];
+      controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+      await controller.initialize();
+      api.chatResult = const VoiceChatResult(
+        reply: 'Finding Mom.',
+        pendingDeviceAction: PendingDeviceAction(
+          id: 'device-call',
+          action: 'initiate_call',
+          arguments: {'contact_name': 'Mom'},
+          description: 'Find Mom and prepare a call.',
+          requiresConfirmation: true,
+        ),
+      );
+
+      await controller.sendTextCommand('Call Mom');
+
+      expect(controller.deviceConfirmation, isNull);
+      expect(controller.turns.last.text, contains("couldn't find a contact"));
+      expect(platform.dialedNumbers, isEmpty);
+    });
+
+    test(
+      'find_contact lists duplicate contacts without preparing a call',
+      () async {
+        platform.contacts = const [
+          ContactCandidate(contactId: '1', name: 'Mom', number: '1111111111'),
+          ContactCandidate(contactId: '2', name: 'Mom', number: '2222222222'),
+        ];
+        controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+        await controller.initialize();
+        api.chatResult = const VoiceChatResult(
+          reply: 'Looking up Mom.',
+          pendingDeviceAction: PendingDeviceAction(
+            id: 'device-find',
+            action: 'find_contact',
+            arguments: {'contact_name': 'Mom'},
+            description: 'Look up Mom in contacts.',
+          ),
+        );
+
+        await controller.sendTextCommand('Find Mom');
+
+        expect(controller.contactChoices?.forCalling, isFalse);
+        expect(controller.contactChoices?.contacts, hasLength(2));
+        expect(controller.deviceConfirmation, isNull);
+        expect(
+          controller.turns.last.text,
+          contains('I found 2 contacts named Mom'),
+        );
+
+        controller.dismissContactChoices();
+        expect(controller.contactChoices, isNull);
+      },
+    );
+
+    test(
+      'uninstall_application confirms locally then opens Android prompt',
+      () async {
+        platform.uninstallApp = const DeviceAppInfo(
+          packageName: 'com.google.android.youtube',
+          label: 'YouTube',
+        );
+        controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+        await controller.initialize();
+        api.chatResult = const VoiceChatResult(
+          reply: 'Preparing uninstall.',
+          pendingDeviceAction: PendingDeviceAction(
+            id: 'device-uninstall',
+            action: 'uninstall_application',
+            arguments: {'app_name': 'YouTube'},
+            description: 'Prepare to uninstall YouTube.',
+            requiresConfirmation: true,
+          ),
+        );
+
+        await controller.sendTextCommand('Uninstall YouTube');
+
+        expect(
+          controller.deviceConfirmation?.kind,
+          DeviceConfirmationKind.uninstall,
+        );
+        expect(
+          controller.deviceConfirmation?.packageName,
+          'com.google.android.youtube',
+        );
+        expect(platform.uninstalledPackages, isEmpty);
+        expect(controller.turns.last.text, contains('Android will ask'));
+
+        await controller.confirmDeviceConfirmation();
+
+        expect(platform.uninstalledPackages, ['com.google.android.youtube']);
+        expect(controller.deviceConfirmation, isNull);
+        expect(
+          controller.turns.last.text,
+          contains('Android is asking you to confirm uninstalling YouTube.'),
+        );
+      },
+    );
+
+    test('uninstall of a system app is refused before confirmation', () async {
+      platform.uninstallLookupError = const VoicePlatformException(
+        'app_not_uninstallable',
+        'YouTube is a system app and can\'t be uninstalled.',
+      );
+      controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+      await controller.initialize();
+      api.chatResult = const VoiceChatResult(
+        reply: 'Preparing uninstall.',
+        pendingDeviceAction: PendingDeviceAction(
+          id: 'device-uninstall',
+          action: 'uninstall_application',
+          arguments: {'app_name': 'YouTube'},
+          description: 'Prepare to uninstall YouTube.',
+          requiresConfirmation: true,
+        ),
+      );
+
+      await controller.sendTextCommand('Uninstall YouTube');
+
+      expect(controller.deviceConfirmation, isNull);
+      expect(controller.turns.last.text, contains('system app'));
+      expect(platform.uninstalledPackages, isEmpty);
+    });
+
+    test('unknown device actions are rejected safely', () async {
+      controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+      await controller.initialize();
+      api.chatResult = const VoiceChatResult(
+        reply: 'Doing something.',
+        pendingDeviceAction: PendingDeviceAction(
+          id: 'device-unknown',
+          action: 'delete_everything',
+          arguments: {},
+          description: 'Delete everything.',
+        ),
+      );
+
+      await controller.sendTextCommand('Do something');
+
+      expect(
+        controller.turns.last.text,
+        contains('not supported by this version'),
+      );
+      expect(platform.calls, isNot(contains('openApplication')));
+      expect(platform.dialedNumbers, isEmpty);
     });
   });
 }

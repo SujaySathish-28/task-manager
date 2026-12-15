@@ -30,18 +30,54 @@ class PendingVoiceConfirmation {
   }
 }
 
+/// A device action queued by the AI backend for on-device execution.
+///
+/// The backend only supplies an allowlisted action name and validated
+/// human-friendly arguments; package names, contacts, and phone numbers are
+/// resolved on the Android device.
+class PendingDeviceAction {
+  const PendingDeviceAction({
+    required this.id,
+    required this.action,
+    required this.arguments,
+    required this.description,
+    this.requiresConfirmation = false,
+  });
+
+  final String id;
+  final String action;
+  final Map<String, dynamic> arguments;
+  final String description;
+  final bool requiresConfirmation;
+
+  factory PendingDeviceAction.fromJson(Map<String, dynamic> json) {
+    final rawArgs = json['arguments'];
+    return PendingDeviceAction(
+      id: json['id']?.toString() ?? '',
+      action: json['action']?.toString() ?? '',
+      arguments: rawArgs is Map
+          ? Map<String, dynamic>.from(rawArgs)
+          : const <String, dynamic>{},
+      description: json['description']?.toString() ?? '',
+      requiresConfirmation: json['requiresConfirmation'] == true,
+    );
+  }
+}
+
 class VoiceChatResult {
   const VoiceChatResult({
     required this.reply,
     this.language,
     this.languageName,
     this.pendingConfirmation,
+    this.pendingDeviceAction,
   });
 
   final String reply;
   final String? language;
   final String? languageName;
   final PendingVoiceConfirmation? pendingConfirmation;
+  final PendingDeviceAction? pendingDeviceAction;
 }
 
 class VoiceAudio {
@@ -235,8 +271,23 @@ class HttpVoiceApi implements VoiceApi {
       );
       if (parsed.id.isNotEmpty) pending = parsed;
     }
-    if (!allowMissingPending && pending == null && data['requiresConfirmation'] == true) {
-      throw const ApiException('The assistant needs confirmation, but no action was returned.');
+
+    PendingDeviceAction? deviceAction;
+    final deviceJson = data['pendingDeviceAction'];
+    if (deviceJson is Map) {
+      final parsed = PendingDeviceAction.fromJson(
+        Map<String, dynamic>.from(deviceJson),
+      );
+      if (parsed.action.isNotEmpty) deviceAction = parsed;
+    }
+
+    if (!allowMissingPending &&
+        pending == null &&
+        deviceAction == null &&
+        data['requiresConfirmation'] == true) {
+      throw const ApiException(
+        'The assistant needs confirmation, but no action was returned.',
+      );
     }
 
     return VoiceChatResult(
@@ -244,6 +295,7 @@ class HttpVoiceApi implements VoiceApi {
       language: data['language']?.toString(),
       languageName: data['languageName']?.toString(),
       pendingConfirmation: pending,
+      pendingDeviceAction: deviceAction,
     );
   }
 

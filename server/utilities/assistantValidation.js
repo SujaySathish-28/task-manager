@@ -1,6 +1,6 @@
 const { createError } = require('./response')
 
-const supportedWakeWords = Object.freeze(['magnus', 'jarvis', 'nova', 'friday', 'athena'])
+const supportedWakeWords = Object.freeze(['jarvis'])
 const notificationPreferenceKeys = Object.freeze(['taskReminders', 'alarms', 'todoNudges', 'dailySummary'])
 const allowedProfileFields = new Set([
   'displayName',
@@ -16,7 +16,7 @@ const defaultNotificationPreferences = () => ({ taskReminders: true, alarms: tru
 
 const defaultAssistantProfile = () => ({
   displayName: 'Magnus',
-  wakeWordProfile: 'magnus',
+  wakeWordProfile: 'jarvis',
   voiceEnabled: true,
   voiceRepliesEnabled: true,
   voiceLanguage: 'en',

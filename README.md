@@ -28,7 +28,8 @@ task-manager/
     lib/core/           Config, models, API client, secure storage, theme, widgets
     lib/features/       Auth, onboarding, dashboard, tasks, assistant, settings, home
     test/               Flutter unit, controller, and widget tests
-    README.md           Android setup, API contracts, and Phase 1 limitations
+    README.md           Android setup, API contracts, and mobile limitations
+  WAKEWORD_SUMMARY.md   openWakeWord wake word: assets, licensing, tests, device checklist
 ```
 
 ## Install and configure
@@ -51,7 +52,7 @@ Copy-Item .env.example .env
 
 Update `server/.env` with your MongoDB connection string. For local MongoDB, `mongodb://127.0.0.1:27017/task-manager` works. For MongoDB Atlas, replace `MONGODB_URI` with the SRV connection string and allow your development IP in Atlas Network Access. Use a long random `AUTH_SECRET`. For a cross-site HTTPS deployment, set `COOKIE_SAME_SITE=none`, `NODE_ENV=production`, and serve both frontend and API over HTTPS. Never commit either `.env` file.
 
-The Android app needs Flutter 3.50+, JDK 17, and Android SDK platform 37. It has no `.env` file; the API URL is supplied with `--dart-define` at build time. See [mobile/README.md](mobile/README.md).
+The Android app needs Flutter 3.50+, JDK 17, and Android SDK platform 37. It has no `.env` file; the API URL is supplied with `--dart-define` at build time. “Hey Jarvis” wake-word detection runs fully on-device through bundled openWakeWord models and needs no access key, download, or training. See [mobile/README.md](mobile/README.md) and [WAKEWORD_SUMMARY.md](WAKEWORD_SUMMARY.md).
 
 ## Run locally
 
@@ -193,7 +194,7 @@ GET   /api/assistant/profile
 PATCH /api/assistant/profile
 ```
 
-The protected assistant profile stores `displayName`, `wakeWordProfile` (`magnus`, `jarvis`, `nova`, `friday`, `athena`), `voiceEnabled`, `voiceRepliesEnabled`, `voiceLanguage`, `notificationPreferences`, and `onboardingCompleted`. A display name is only a label; it never changes the spoken wake word. Profiles are created on first read with default values and are deleted with the owning account.
+The protected assistant profile stores `displayName`, `wakeWordProfile` (currently only `jarvis`, which maps to the bundled “Hey Jarvis” model; legacy values are migrated), `voiceEnabled`, `voiceRepliesEnabled`, `voiceLanguage`, `notificationPreferences`, and `onboardingCompleted`. A display name is only a label; it never changes the spoken wake word. Profiles are created on first read with default values and are deleted with the owning account.
 
 ## To-Do Lists API
 
@@ -278,7 +279,7 @@ flutter build apk --debug
 
 The integration suite covers authentication, mobile bearer sessions, assistant profiles, password hashing, protected routes, dashboard access, task CRUD, To-Do CRUD and ownership, cascade deletion, voice preview/execution, and invalid voice actions. Do not point `TEST_MONGODB_URI` at production.
 
-The Flutter suite has 18 passing tests covering the auth/session controller, task controller and filters, model parsing, login validation, and task-tile interaction. `flutter build apk --debug` produces `mobile/build/app/outputs/flutter-apk/app-debug.apk`; a debug APK has been built successfully but has not yet been exercised on a physical device or emulator.
+The Flutter suite has 40 passing tests covering auth/session, tasks and filters, model parsing, login validation, task tiles, device actions, and the wake-word controller. `flutter build apk --debug` produces `mobile/build/app/outputs/flutter-apk/app-debug.apk` and packages the openWakeWord assets plus ONNX Runtime; a debug APK has been built successfully but has not yet been exercised on a physical device or emulator.
 
 FastAPI assistant settings are `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL`, `LLM_MODEL`, `ASSISTANT_HISTORY_LIMIT`, `ASSISTANT_TOOL_ROUNDS`, `ASSISTANT_REPLY_MAX_CHARS`, and `ASSISTANT_PENDING_TTL_SECONDS` in `voice-service/.env`. The browser never receives the key. With no provider configured, the general assistant reports that it is unconfigured; the legacy `/voice/command` route still uses its finite deterministic parser. The assistant can return conversational replies, but only allowlisted task/To-Do tools are sent to Express. Provider output is validated against the Python schemas, and all execution is scoped through the authenticated Express session.
 
@@ -329,4 +330,4 @@ FastAPI assistant settings are `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL`, `LL
 - The legacy rule parser intentionally supports a finite command grammar and is only used by `/voice/command`; the chat page requires an LLM provider.
 - Recorded audio is transcribed remotely by ElevenLabs, so voice turns depend on provider latency. Typed messages use the same assistant flow without audio.
 - Hands-free mode uses browser-side voice activity detection rather than a full-duplex streaming provider. Each turn starts after 800 ms of silence, and speaker echo can occasionally interrupt playback; headphones give the most reliable experience.
-- The Android app is Phase 1: it has no wake-word detection, audio capture, notifications, To-Do lists, offline cache, or production signing yet. It fetches at most the first 100 matching tasks and has not been runtime-tested on a device/emulator. See [mobile/README.md](mobile/README.md).
+- The Android app implements mobile auth, tasks, assistant voice turns, device actions, and on-device “Hey Jarvis” detection, but has had no on-device runtime testing yet (wake accuracy, microphone handoff, foreground-service behavior, and battery use are unverified). It still lacks To-Do lists, offline cache, and production signing, and fetches at most the first 100 matching tasks. See [mobile/README.md](mobile/README.md) and [WAKEWORD_SUMMARY.md](WAKEWORD_SUMMARY.md).

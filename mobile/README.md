@@ -1,8 +1,8 @@
-# Taskflow Mobile (Phase 1)
+# Taskflow Mobile
 
-The Android companion to Taskflow, built with Flutter. Phase 1 delivers a production-shaped foundation: the existing Taskflow account and task data, a responsive dashboard and task manager, assistant onboarding/personalization, and settings.
+The Android companion to Taskflow, built with Flutter. It provides the existing Taskflow account and task data, a responsive dashboard and task manager, assistant onboarding/personalization, voice conversations, allowlisted device actions, alarms/reminders, and settings.
 
-Phase 1 intentionally does **not** listen for a wake word, capture audio, deliver notifications, or control Android settings. The microphone permission control is groundwork for the voice phase and nothing records in the background.
+Wake-word detection uses bundled openWakeWord models for **“Hey Jarvis”** and runs fully on-device. It needs no access key, download, or training, and audio never leaves the phone. Listening is off until the user enables it from the Assistant screen. See [WAKEWORD_SUMMARY.md](../WAKEWORD_SUMMARY.md).
 
 ## Included
 
@@ -12,14 +12,14 @@ Phase 1 intentionally does **not** listen for a wake word, capture audio, delive
 - Dashboard with real `GET /api/dashboard` data: status counts, today, upcoming, and recently added tasks.
 - Task list with search, status/priority filters, create, edit, complete/reopen, and delete.
 - Responsive shell: bottom navigation on phones, navigation rail on wider screens.
-- Assistant screen that shows the saved identity and clearly marks voice features as planned.
+- Assistant screen with push-to-talk, continuous “Hey Jarvis” listening, typed chat, confirmations, contact/app/device actions, and on-device model status.
 - Settings for assistant identity, voice/notification preferences, permissions, sign-out, and version info.
 - Light and dark themes.
 
-## Not in Phase 1
+## Not yet included
 
-- Wake-word detection, speech-to-text, text-to-speech, or any background audio.
-- Push/local notifications, alarms, or daily summaries.
+- Custom or non-English wake words (only the bundled “Hey Jarvis” openWakeWord model ships).
+- Daily summaries and general push notifications beyond assistant status.
 - To-Do lists on mobile (the web app still has them).
 - User profile editing, password changes, or account deletion.
 - Offline cache or full task pagination beyond the first 100 results.
@@ -47,7 +47,7 @@ mobile/
       onboarding/             Assistant repository/controller and 3-step setup
       dashboard/              Dashboard repository and screen
       tasks/                  Task repository/controller, list, editor, tile
-      assistant/              Assistant identity/status screen
+      assistant/              Voice assistant screen, controller, and device actions
       settings/               Synced assistant settings and sign-out
       home/                   Responsive navigation shell
       splash/                 Boot/profile loading screen
@@ -88,7 +88,7 @@ PATCH /api/assistant/profile
 The protected profile is one document per user (`AssistantProfile`). Fields:
 
 - `displayName` — free-form label, 2–40 characters.
-- `wakeWordProfile` — one of `magnus`, `jarvis`, `nova`, `friday`, `athena`.
+- `wakeWordProfile` — currently only `jarvis` (the bundled openWakeWord “Hey Jarvis” model); legacy values such as `magnus` are migrated to `jarvis`.
 - `voiceEnabled`, `voiceRepliesEnabled`, `voiceLanguage`.
 - `notificationPreferences` — `taskReminders`, `alarms`, `todoNudges`, `dailySummary`.
 - `onboardingCompleted`.
@@ -144,13 +144,13 @@ flutter test
 flutter build apk --debug
 ```
 
-The Phase 1 verification status:
+Current verification status:
 
-- `flutter analyze` — no issues.
-- `flutter test` — 18 tests pass (auth/session controller, task controller, model parsing, login widget, task tile widget).
-- `flutter build apk --debug` — succeeds; artifact at `build/app/outputs/flutter-apk/app-debug.apk` (about 159 MB debug).
-- Backend unit tests — 20/20 pass.
-- Backend integration suite — passes against `mongodb://127.0.0.1:27017/task-manager-test`, including mobile bearer auth and assistant profile coverage.
+- `flutter analyze --no-fatal-infos` — no errors/warnings; three pre-existing info lints in alarms/reminders screens.
+- `flutter test` — 40 tests pass (auth/session, task controller, model parsing, login widget, task tile, device actions, wake-word controller).
+- `flutter build apk --debug` — succeeds; artifact at `build/app/outputs/flutter-apk/app-debug.apk`. The debug APK bundles all three ABIs, the openWakeWord ONNX assets, and ONNX Runtime (~216 MB); release ABI splits will be smaller.
+- Voice service — 90/90 pytest tests pass. Backend unit tests — 23/23 pass.
+- Backend integration suite still requires local MongoDB. Wake-word detection, microphone handoff, and foreground-service behavior have not yet been exercised on a physical device or emulator.
 
 Backend commands, from the repo root:
 
@@ -163,7 +163,7 @@ npm run test:integration --prefix server
 ## Security notes
 
 - The mobile session token lives only in Android secure storage and an in-memory controller; it is never logged or written to SharedPreferences.
-- Provider/API keys are not used by the mobile app. The app talks only to the existing authenticated Express API.
+- The mobile app uses no wake-word access key and no provider keys. Wake-word models are bundled assets; the app talks only to the existing authenticated Express API and the voice-service.
 - A 401 on a token-bearing request clears the local session and returns the user to sign-in.
 - Cookie/CSRF protections for the web client are unchanged; CSRF is bypassed only when a valid bearer token is used.
 - Debug builds permit cleartext HTTP for local development only. Production must use HTTPS.

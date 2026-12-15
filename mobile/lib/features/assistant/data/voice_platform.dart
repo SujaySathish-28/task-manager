@@ -3,7 +3,53 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
-enum VoiceRuntimeState { off, starting, listening, capturing, thinking, speaking }
+class DeviceAppInfo {
+  const DeviceAppInfo({required this.packageName, required this.label});
+
+  final String packageName;
+  final String label;
+
+  factory DeviceAppInfo.fromMap(Map<String, dynamic> map) {
+    return DeviceAppInfo(
+      packageName: map['packageName']?.toString() ?? '',
+      label: map['label']?.toString().trim().isNotEmpty == true
+          ? map['label'].toString().trim()
+          : map['packageName']?.toString() ?? 'the app',
+    );
+  }
+}
+
+class ContactCandidate {
+  const ContactCandidate({
+    required this.contactId,
+    required this.name,
+    required this.number,
+    this.label = '',
+  });
+
+  final String contactId;
+  final String name;
+  final String number;
+  final String label;
+
+  factory ContactCandidate.fromMap(Map<String, dynamic> map) {
+    return ContactCandidate(
+      contactId: map['contactId']?.toString() ?? '',
+      name: map['name']?.toString() ?? '',
+      number: map['number']?.toString() ?? '',
+      label: map['label']?.toString() ?? '',
+    );
+  }
+}
+
+enum VoiceRuntimeState {
+  off,
+  starting,
+  listening,
+  capturing,
+  thinking,
+  speaking,
+}
 
 VoiceRuntimeState parseVoiceRuntimeState(Object? value) {
   return switch (value?.toString()) {
@@ -16,20 +62,10 @@ VoiceRuntimeState parseVoiceRuntimeState(Object? value) {
   };
 }
 
-enum WakeWordModelStatus {
-  unknown,
-  builtIn,
-  ready,
-  needsProvisioning,
-  failed,
-}
+enum WakeWordModelStatus { unknown, builtIn, unavailable }
 
 class WakeWordModelState {
-  const WakeWordModelState({
-    required this.status,
-    this.kind,
-    this.message,
-  });
+  const WakeWordModelState({required this.status, this.kind, this.message});
 
   const WakeWordModelState.unknown()
     : status = WakeWordModelStatus.unknown,
@@ -40,15 +76,14 @@ class WakeWordModelState {
   final String? kind;
   final String? message;
 
-  bool get isReady =>
-      status == WakeWordModelStatus.builtIn || status == WakeWordModelStatus.ready;
+  bool get isReady => status == WakeWordModelStatus.builtIn;
 
   factory WakeWordModelState.fromMap(Map<String, dynamic> map) {
     final status = switch (map['status']?.toString()) {
-      'builtIn' => WakeWordModelStatus.builtIn,
-      'ready' => WakeWordModelStatus.ready,
-      'needsProvisioning' => WakeWordModelStatus.needsProvisioning,
-      'failed' => WakeWordModelStatus.failed,
+      'builtIn' || 'ready' => WakeWordModelStatus.builtIn,
+      'unavailable' ||
+      'needsProvisioning' ||
+      'failed' => WakeWordModelStatus.unavailable,
       _ => WakeWordModelStatus.unknown,
     };
     return WakeWordModelState(
@@ -176,21 +211,11 @@ abstract interface class VoicePlatform {
 
   Future<VoicePlatformSnapshot> getStatus();
 
-  Future<WakeWordModelState> getModelStatus({
-    required String profileId,
-    required String keyword,
-  });
-
-  Future<WakeWordModelState> provisionModel({
-    required String profileId,
-    required String keyword,
-    required String accessKey,
-  });
+  Future<WakeWordModelState> getModelStatus({required String profileId});
 
   Future<void> startListening({
     required String profileId,
     required String keyword,
-    required String accessKey,
     required String locale,
     required Duration captureTimeout,
     double sensitivity = 0.5,
@@ -200,6 +225,8 @@ abstract interface class VoicePlatform {
     required String locale,
     required Duration captureTimeout,
   });
+
+  Future<void> startFollowUpCapture({required Duration captureTimeout});
 
   Future<void> stopListening();
 
@@ -211,9 +238,25 @@ abstract interface class VoicePlatform {
 
   Future<void> stopCaptureEarly();
 
-  Future<void> playAudio(Uint8List bytes, String mimeType);
+  Future<void> playAudio(
+    Uint8List bytes,
+    String mimeType, {
+    bool followUp = false,
+  });
 
   Future<void> stopAudio();
+
+  Future<DeviceAppInfo> openApplication(String appName);
+
+  Future<DeviceAppInfo> findUninstallableApplication(String appName);
+
+  Future<void> requestUninstall(String packageName);
+
+  Future<List<ContactCandidate>> searchContacts(String query);
+
+  Future<void> dialNumber(String number);
+
+  Future<void> openSystemSetting(String setting);
 }
 
 class MethodChannelVoicePlatform implements VoicePlatform {
@@ -246,25 +289,8 @@ class MethodChannelVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<WakeWordModelState> getModelStatus({
-    required String profileId,
-    required String keyword,
-  }) async {
+  Future<WakeWordModelState> getModelStatus({required String profileId}) async {
     final map = await _invokeMap('modelStatus', {'profileId': profileId});
-    return WakeWordModelState.fromMap(map);
-  }
-
-  @override
-  Future<WakeWordModelState> provisionModel({
-    required String profileId,
-    required String keyword,
-    required String accessKey,
-  }) async {
-    final map = await _invokeMap('provisionModel', {
-      'profileId': profileId,
-      'keyword': keyword,
-      'accessKey': accessKey,
-    });
     return WakeWordModelState.fromMap(map);
   }
 
@@ -272,7 +298,6 @@ class MethodChannelVoicePlatform implements VoicePlatform {
   Future<void> startListening({
     required String profileId,
     required String keyword,
-    required String accessKey,
     required String locale,
     required Duration captureTimeout,
     double sensitivity = 0.5,
@@ -280,7 +305,6 @@ class MethodChannelVoicePlatform implements VoicePlatform {
     await _invokeBool('startListening', {
       'profileId': profileId,
       'keyword': keyword,
-      'accessKey': accessKey,
       'locale': locale,
       'timeoutMs': captureTimeout.inMilliseconds,
       'sensitivity': sensitivity,
@@ -294,6 +318,13 @@ class MethodChannelVoicePlatform implements VoicePlatform {
   }) async {
     await _invokeBool('startCapture', {
       'locale': locale,
+      'timeoutMs': captureTimeout.inMilliseconds,
+    });
+  }
+
+  @override
+  Future<void> startFollowUpCapture({required Duration captureTimeout}) async {
+    await _invokeBool('followUpCapture', {
       'timeoutMs': captureTimeout.inMilliseconds,
     });
   }
@@ -336,13 +367,66 @@ class MethodChannelVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<void> playAudio(Uint8List bytes, String mimeType) async {
-    await _invokeBool('playAudio', {'bytes': bytes, 'mimeType': mimeType});
+  Future<void> playAudio(
+    Uint8List bytes,
+    String mimeType, {
+    bool followUp = false,
+  }) async {
+    await _invokeBool('playAudio', {
+      'bytes': bytes,
+      'mimeType': mimeType,
+      'followUp': followUp,
+    });
   }
 
   @override
   Future<void> stopAudio() async {
     await _invokeBool('stopAudio');
+  }
+
+  @override
+  Future<DeviceAppInfo> openApplication(String appName) async {
+    final map = await _invokeMap('openApplication', {'appName': appName});
+    return DeviceAppInfo.fromMap(map);
+  }
+
+  @override
+  Future<DeviceAppInfo> findUninstallableApplication(String appName) async {
+    final map = await _invokeMap('findUninstallableApplication', {
+      'appName': appName,
+    });
+    return DeviceAppInfo.fromMap(map);
+  }
+
+  @override
+  Future<void> requestUninstall(String packageName) async {
+    await _invokeMap('requestUninstall', {'packageName': packageName});
+  }
+
+  @override
+  Future<List<ContactCandidate>> searchContacts(String query) async {
+    final map = await _invokeMap('searchContacts', {'query': query});
+    final raw = map['contacts'];
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map(
+          (item) => ContactCandidate.fromMap(Map<String, dynamic>.from(item)),
+        )
+        .where(
+          (contact) => contact.name.isNotEmpty && contact.number.isNotEmpty,
+        )
+        .toList(growable: false);
+  }
+
+  @override
+  Future<void> dialNumber(String number) async {
+    await _invokeMap('dialNumber', {'number': number});
+  }
+
+  @override
+  Future<void> openSystemSetting(String setting) async {
+    await _invokeMap('openSystemSetting', {'setting': setting});
   }
 
   Future<Map<String, dynamic>> _invokeMap(
@@ -414,7 +498,8 @@ class MethodChannelVoicePlatform implements VoicePlatform {
       'speechError' => VoiceSpeechErrorEvent(
         code: map['code']?.toString() ?? 'assistant_error',
         message:
-            map['message']?.toString() ?? 'The assistant could not complete that action.',
+            map['message']?.toString() ??
+            'The assistant could not complete that action.',
       ),
       'model' => VoiceModelEvent(
         profileId: map['profileId']?.toString() ?? '',
@@ -430,6 +515,7 @@ class MethodChannelVoicePlatform implements VoicePlatform {
 abstract interface class VoicePermissions {
   Future<bool> ensureMicrophone();
   Future<bool> microphoneGranted();
+  Future<bool> ensureContacts();
   Future<bool> ensureNotifications();
   Future<bool> openSettings();
 }
@@ -449,6 +535,16 @@ class PermissionHandlerVoicePermissions implements VoicePermissions {
   Future<bool> microphoneGranted() async {
     try {
       final status = await Permission.microphone.status;
+      return status.isGranted || status.isLimited;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> ensureContacts() async {
+    try {
+      final status = await Permission.contacts.request();
       return status.isGranted || status.isLimited;
     } catch (_) {
       return false;

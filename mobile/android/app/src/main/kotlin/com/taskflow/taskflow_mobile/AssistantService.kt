@@ -1,8 +1,5 @@
 package com.taskflow.taskflow_mobile
 
-import ai.picovoice.porcupine.Porcupine
-import ai.picovoice.porcupine.PorcupineException
-import ai.picovoice.porcupine.PorcupineManager
 import android.Manifest
 import android.app.NotificationManager
 import android.app.Service
@@ -20,6 +17,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -32,7 +30,7 @@ import java.util.concurrent.Executors
 /**
  * Foreground service that owns all microphone work for the assistant.
  *
- * Wake-word detection (Porcupine) only runs while the service is in the
+ * Wake-word detection (openWakeWord) only runs while the service is in the
  * `listening` state. When a keyword is detected the engine is paused before
  * Android's SpeechRecognizer starts, so the microphone is only used by one
  * component at a time. Command audio stays inside the platform speech service;
@@ -55,19 +53,18 @@ class AssistantService : Service() {
         private set
 
     @Volatile
-    internal var profileId: String = "magnus"
+    internal var profileId: String = WakeWordModelStore.DEFAULT_PROFILE
         private set
 
     @Volatile
-    internal var keyword: String = "Magnus"
+    internal var keyword: String = WakeWordModelStore.KEYWORD
         private set
 
-    private var accessKey: String = ""
     private var localeTag: String = Locale.getDefault().toLanguageTag()
     private var captureTimeoutMs: Long = 20_000L
     private var sensitivity: Float = 0.5f
 
-    private var porcupineManager: PorcupineManager? = null
+    private var wakeWordEngine: OpenWakeWordEngine? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var mediaPlayer: MediaPlayer? = null
     private var replyAudioFile: File? = null
@@ -83,6 +80,12 @@ class AssistantService : Service() {
     private var lastPartial: String = ""
     private var sessionGeneration = 0L
     private var lastWakeNotificationAt = 0L
+    private var captureAttemptId = 0
+    private var recognizerStartedAt = 0L
+    private var noSpeechRetries = 0
+    private var captureStopRequested = false
+    private var followUpAfterPlayback = false
+    private var playbackPending = false
 
     private val captureTimeout = Runnable {
         if (state == STATE_CAPTURING) {
@@ -108,97 +111,144 @@ class AssistantService : Service() {
         }
     }
 
-    private val recognitionListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) = Unit
+    private fun createRecognitionListener(attemptId: Int): RecognitionListener =
+        object : RecognitionListener {
+            private fun isCurrentAttempt(): Boolean =
+                attemptId == captureAttemptId && !captureCancelled
 
-        override fun onBeginningOfSpeech() = Unit
+            override fun onReadyForSpeech(params: Bundle?) = Unit
 
-        override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBeginningOfSpeech() = Unit
 
-        override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
 
-        override fun onEndOfSpeech() {
-            if (state == STATE_CAPTURING) {
-                setState(STATE_THINKING)
-            }
-        }
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
 
-        override fun onError(error: Int) {
-            if (state != STATE_CAPTURING && state != STATE_THINKING) return
-            if (captureCancelled) return
-
-            val partial = lastPartial.trim()
-            if (
-                (error == SpeechRecognizer.ERROR_NO_MATCH ||
-                    error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
-                partial.isNotEmpty()
-            ) {
-                finishCaptureSuccess(partial)
-                return
+            override fun onEndOfSpeech() {
+                if (!isCurrentAttempt()) return
+                if (state == STATE_CAPTURING) {
+                    setState(STATE_THINKING)
+                }
             }
 
-            if (preferOffline && !retriedOnline && shouldRetryOnline(error)) {
-                retriedOnline = true
-                preferOffline = false
+            override fun onError(error: Int) {
+                if (!isCurrentAttempt()) return
+                if (state != STATE_CAPTURING && state != STATE_THINKING) return
+
+                val partial = lastPartial.trim()
+                if (
+                    (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
+                    partial.isNotEmpty()
+                ) {
+                    finishCaptureSuccess(partial)
+                    return
+                }
+
+                Log.i(
+                    TAG,
+                    "Speech recognition error $error " +
+                        "(partial=${partial.length}, retries=$noSpeechRetries)",
+                )
+
+                // Some on-device recognizers end a silent session almost
+                // immediately, ignoring the requested minimum length. Retry a
+                // few times so a wake-word turn always gives the user several
+                // seconds to start speaking.
+                if (noSpeechDetected(error, partial) && canRetryNoSpeech()) {
+                    noSpeechRetries++
+                    destroySpeechRecognizer()
+                    setState(STATE_CAPTURING)
+                    mainHandler.postDelayed({
+                        if (state == STATE_CAPTURING && !isStopping) {
+                            startSpeechRecognizer(preferOffline)
+                        }
+                    }, NO_SPEECH_RETRY_DELAY_MS)
+                    return
+                }
+
+                if (preferOffline && !retriedOnline && shouldRetryOnline(error)) {
+                    retriedOnline = true
+                    preferOffline = false
+                    destroySpeechRecognizer()
+                    setState(STATE_CAPTURING)
+                    // Let the old service connection finish tearing down before
+                    // binding a fresh recognizer. Stale callbacks from the old
+                    // attempt are ignored by the attempt-id check above.
+                    mainHandler.postDelayed({
+                        if (state == STATE_CAPTURING && !isStopping) {
+                            startSpeechRecognizer(preferOffline = false)
+                        }
+                    }, ONLINE_RETRY_DELAY_MS)
+                    return
+                }
+
+                // Google's recognizer starts its offline (Soda) engine even
+                // for online requests. A missing on-device language pack must
+                // not abort an otherwise healthy online session.
+                if (
+                    !preferOffline &&
+                    (error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED)
+                ) {
+                    Log.w(TAG, "Ignoring offline language error $error during online recognition")
+                    return
+                }
+
+                val code = when (error) {
+                    SpeechRecognizer.ERROR_AUDIO -> "sttAudio"
+                    SpeechRecognizer.ERROR_CLIENT -> "sttFailed"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "microphonePermission"
+                    SpeechRecognizer.ERROR_NETWORK,
+                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                    SpeechRecognizer.ERROR_SERVER,
+                    SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "sttNetwork"
+                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "sttLanguage"
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "noSpeech"
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "microphoneBusy"
+                    SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "sttBusy"
+                    else -> "sttFailed"
+                }
+                val message = messageForSpeechError(code)
                 destroySpeechRecognizer()
-                setState(STATE_CAPTURING)
-                startSpeechRecognizer(preferOffline = false)
-                return
+                if (code == "microphonePermission") {
+                    failAndStop(code, message, clearEnabled = true)
+                } else {
+                    emitSpeechError(code, message)
+                    resumeAfterTurn()
+                }
             }
 
-            val code = when (error) {
-                SpeechRecognizer.ERROR_AUDIO -> "sttAudio"
-                SpeechRecognizer.ERROR_CLIENT -> "sttFailed"
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "microphonePermission"
-                SpeechRecognizer.ERROR_NETWORK,
-                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-                SpeechRecognizer.ERROR_SERVER,
-                SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
-                SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
-                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "sttNetwork"
-                SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "noSpeech"
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "microphoneBusy"
-                SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "sttBusy"
-                else -> "sttFailed"
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (!isCurrentAttempt()) return
+                val text = firstResult(partialResults) ?: return
+                lastPartial = text
+                if (state == STATE_CAPTURING && AssistantBridge.hasEventSink()) {
+                    AssistantBridge.sendEvent(
+                        mapOf("type" to "partial", "text" to text),
+                    )
+                }
             }
-            val message = messageForSpeechError(code)
-            destroySpeechRecognizer()
-            if (code == "microphonePermission") {
-                failAndStop(code, message, clearEnabled = true)
-            } else {
-                emitSpeechError(code, message)
-                resumeAfterTurn()
+
+            override fun onResults(results: Bundle?) {
+                if (!isCurrentAttempt()) return
+                val text = firstResult(results)?.takeIf { it.isNotBlank() }
+                    ?: lastPartial.takeIf { it.isNotBlank() }
+                if (text != null) {
+                    finishCaptureSuccess(text)
+                } else {
+                    emitSpeechError(
+                        "noSpeech",
+                        "I didn't hear anything. Tap Talk and try again.",
+                    )
+                    resumeAfterTurn()
+                }
             }
+
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
         }
-
-        override fun onPartialResults(partialResults: Bundle?) {
-            val text = firstResult(partialResults) ?: return
-            lastPartial = text
-            if (state == STATE_CAPTURING && AssistantBridge.hasEventSink()) {
-                AssistantBridge.sendEvent(
-                    mapOf("type" to "partial", "text" to text),
-                )
-            }
-        }
-
-        override fun onResults(results: Bundle?) {
-            if (captureCancelled) return
-            val text = firstResult(results)?.takeIf { it.isNotBlank() }
-                ?: lastPartial.takeIf { it.isNotBlank() }
-            if (text != null) {
-                finishCaptureSuccess(text)
-            } else {
-                emitSpeechError(
-                    "noSpeech",
-                    "I didn't hear anything. Tap Talk and try again.",
-                )
-                resumeAfterTurn()
-            }
-        }
-
-        override fun onEvent(eventType: Int, params: Bundle?) = Unit
-    }
 
     override fun onCreate() {
         super.onCreate()
@@ -241,7 +291,7 @@ class AssistantService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         cancelCaptureInternal()
         stopAudioInternal()
-        releasePorcupine()
+        releaseWakeWordEngine()
         if (state != STATE_OFF) {
             state = STATE_OFF
             AssistantBridge.sendEvent(
@@ -277,9 +327,10 @@ class AssistantService : Service() {
 
         resetTransientWork()
         continuous = true
-        profileId = intent.getStringExtra(EXTRA_PROFILE_ID) ?: "magnus"
-        keyword = intent.getStringExtra(EXTRA_KEYWORD) ?: "Magnus"
-        accessKey = intent.getStringExtra(EXTRA_ACCESS_KEY).orEmpty()
+        profileId = WakeWordModelStore.normalizeProfileId(
+            intent.getStringExtra(EXTRA_PROFILE_ID).orEmpty(),
+        )
+        keyword = WakeWordModelStore.KEYWORD
         localeTag = intent.getStringExtra(EXTRA_LOCALE) ?: Locale.getDefault().toLanguageTag()
         sensitivity = (intent.getFloatExtra(EXTRA_SENSITIVITY, 0.5f)).coerceIn(0.1f, 0.9f)
         captureTimeoutMs = intent.getLongExtra(EXTRA_TIMEOUT_MS, 20_000L)
@@ -303,6 +354,37 @@ class AssistantService : Service() {
         setState(STATE_STARTING)
         val generation = ++sessionGeneration
         initializeWakeWordAsync(generation)
+    }
+
+    /**
+     * Reopens the microphone after an assistant reply that expects an answer.
+     * When spoken audio is still being prepared or played, the request is
+     * deferred until playback finishes so the reply is not talked over.
+     */
+    fun startFollowUpCapture(timeoutMs: Long? = null): Boolean {
+        mainHandler.post {
+            if (isStopping) return@post
+            if (timeoutMs != null) {
+                captureTimeoutMs = timeoutMs.coerceIn(5_000L, 60_000L)
+            }
+            if (playbackPending || state == STATE_SPEAKING) {
+                followUpAfterPlayback = true
+                return@post
+            }
+            if (
+                state == STATE_CAPTURING ||
+                state == STATE_STARTING ||
+                state == STATE_OFF
+            ) {
+                return@post
+            }
+            if (state == STATE_LISTENING) {
+                pauseWakeWord()
+            }
+            turnActive = true
+            beginCapture()
+        }
+        return true
     }
 
     private fun startCaptureSession(intent: Intent, fromNotification: Boolean) {
@@ -341,7 +423,7 @@ class AssistantService : Service() {
                 return
             }
         } else {
-            stopPorcupine()
+            pauseWakeWord()
         }
 
         turnActive = true
@@ -368,7 +450,9 @@ class AssistantService : Service() {
         captureCancelled = true
         cancelCaptureInternal()
         stopAudioInternal()
-        releasePorcupine()
+        releaseWakeWordEngine()
+        followUpAfterPlayback = false
+        playbackPending = false
         state = STATE_OFF
     }
 
@@ -381,8 +465,10 @@ class AssistantService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         captureCancelled = true
         cancelCaptureInternal()
+        followUpAfterPlayback = false
+        playbackPending = false
         stopAudioInternal()
-        releasePorcupine()
+        releaseWakeWordEngine()
         if (state != STATE_OFF) {
             setState(STATE_OFF)
         }
@@ -428,7 +514,7 @@ class AssistantService : Service() {
         captureCancelled = true
         cancelCaptureInternal()
         stopAudioInternal()
-        releasePorcupine()
+        releaseWakeWordEngine()
         if (state != STATE_OFF) {
             setState(STATE_OFF)
         }
@@ -447,7 +533,7 @@ class AssistantService : Service() {
         captureCancelled = true
         cancelCaptureInternal()
         stopAudioInternal()
-        releasePorcupine()
+        releaseWakeWordEngine()
         if (state != STATE_OFF) setState(STATE_OFF)
         if (isForeground) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -464,101 +550,51 @@ class AssistantService : Service() {
     private fun initializeWakeWordAsync(generation: Long) {
         worker.execute {
             try {
-                val model = WakeWordModelStore.resolve(
-                    applicationContext,
-                    profileId,
-                    keyword,
-                    accessKey,
-                ) { status, message ->
-                    if (generation != sessionGeneration || isStopping) return@resolve
-                    AssistantBridge.sendEvent(
-                        mapOf(
-                            "type" to "model",
-                            "profileId" to profileId,
-                            "status" to status,
-                            "message" to message,
-                        ),
-                    )
-                    if (message != null) {
-                        mainHandler.post {
-                            if (isForeground && state == STATE_STARTING) {
-                                updateNotification(message)
-                            }
-                        }
-                    }
-                }
-
+                val model = WakeWordModelStore.resolve(applicationContext, profileId)
                 if (generation != sessionGeneration || isStopping) return@execute
 
-                val builder = PorcupineManager.Builder()
-                    .setAccessKey(accessKey)
-                    .setSensitivity(sensitivity)
-                    .setErrorCallback { error ->
-                        mainHandler.post {
-                            if (generation == sessionGeneration && !isStopping) {
-                                val (code, message) = wakeWordError(error)
-                                failAndStop(code, message, clearEnabled = true)
-                            }
-                        }
-                    }
-                if (model.builtIn) {
-                    builder.setKeyword(Porcupine.BuiltInKeyword.JARVIS)
-                } else {
-                    builder.setKeywordPath(
-                        requireNotNull(model.path) { "Missing wake-word model" },
-                    )
-                }
-                val manager = try {
-                    builder.build(applicationContext) {
-                        mainHandler.post { onWakeWordDetected() }
-                    }
-                } catch (error: PorcupineException) {
-                    val (code, message) = wakeWordError(error)
-                    mainHandler.post {
-                        if (generation == sessionGeneration) {
-                            failAndStop(code, message, clearEnabled = true)
-                        }
-                    }
+                val engine = OpenWakeWordEngine(
+                    context = applicationContext,
+                    wakeWordAssetPath = model.assetPath,
+                    threshold = thresholdForSensitivity(sensitivity),
+                )
+
+                if (generation != sessionGeneration || isStopping) {
+                    engine.release()
                     return@execute
                 }
 
                 mainHandler.post {
                     if (generation != sessionGeneration || isStopping) {
-                        try {
-                            manager.delete()
-                        } catch (_: Exception) {
-                            // The engine never started; nothing else to release.
-                        }
+                        engine.release()
                         return@post
                     }
-                    releasePorcupine()
-                    porcupineManager = manager
+                    releaseWakeWordEngine()
+                    wakeWordEngine = engine
+                    AssistantBridge.sendEvent(
+                        mapOf(
+                            "type" to "model",
+                            "profileId" to profileId,
+                            "status" to "builtIn",
+                            "message" to WakeWordModelStore.READY_MESSAGE,
+                        ),
+                    )
                     try {
-                        manager.start()
-                        setState(STATE_LISTENING)
-                    } catch (error: PorcupineException) {
-                        val (code, message) = wakeWordError(error)
-                        failAndStop(code, message, clearEnabled = true)
-                    }
-                }
-            } catch (error: WakeWordModelStore.ProvisioningException) {
-                if (generation == sessionGeneration && !isStopping) {
-                    mainHandler.post {
+                        startWakeWordEngine()
+                    } catch (error: OpenWakeWordEngine.WakeWordException) {
                         AssistantBridge.sendEvent(
                             mapOf(
                                 "type" to "model",
                                 "profileId" to profileId,
-                                "status" to "failed",
+                                "status" to "unavailable",
                                 "message" to error.message,
                             ),
                         )
+                        releaseWakeWordEngine()
                         failAndStop(error.code, error.message, clearEnabled = true)
-                    }
-                }
-            } catch (error: Exception) {
-                Log.w(TAG, "Wake-word startup failed (${error.javaClass.simpleName})")
-                if (generation == sessionGeneration && !isStopping) {
-                    mainHandler.post {
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Wake-word startup failed (${error.javaClass.simpleName})")
+                        releaseWakeWordEngine()
                         failAndStop(
                             "wakeWordStartFailed",
                             "Wake-word listening could not start. Try again.",
@@ -566,8 +602,73 @@ class AssistantService : Service() {
                         )
                     }
                 }
+            } catch (error: WakeWordModelStore.ModelUnavailableException) {
+                onWakeWordInitializationFailure(generation, error.code, error.message)
+            } catch (error: OpenWakeWordEngine.WakeWordException) {
+                onWakeWordInitializationFailure(generation, error.code, error.message)
+            } catch (error: Exception) {
+                Log.w(TAG, "Wake-word startup failed (${error.javaClass.simpleName})")
+                onWakeWordInitializationFailure(
+                    generation,
+                    "wakeWordStartFailed",
+                    "Wake-word listening could not start. Try again.",
+                )
             }
         }
+    }
+
+    private fun onWakeWordInitializationFailure(
+        generation: Long,
+        code: String,
+        message: String,
+    ) {
+        if (generation != sessionGeneration || isStopping) return
+        mainHandler.post {
+            if (generation != sessionGeneration || isStopping) return@post
+            AssistantBridge.sendEvent(
+                mapOf(
+                    "type" to "model",
+                    "profileId" to profileId,
+                    "status" to "unavailable",
+                    "message" to message,
+                ),
+            )
+            failAndStop(code, message, clearEnabled = true)
+        }
+    }
+
+    private fun startWakeWordEngine() {
+        val engine = wakeWordEngine ?: throw OpenWakeWordEngine.WakeWordException(
+            "wakeWordUnavailable",
+            "Wake-word listening is not available. Open Taskflow and try again.",
+        )
+        engine.start(
+            onDetected = { onWakeWordDetected() },
+            onError = { code, message ->
+                mainHandler.post {
+                    if (
+                        !isStopping &&
+                        (state == STATE_STARTING || state == STATE_LISTENING)
+                    ) {
+                        AssistantBridge.sendEvent(
+                            mapOf(
+                                "type" to "model",
+                                "profileId" to profileId,
+                                "status" to "unavailable",
+                                "message" to message,
+                            ),
+                        )
+                        failAndStop(code, message, clearEnabled = true)
+                    }
+                }
+            },
+        )
+        if (state != STATE_LISTENING) setState(STATE_LISTENING)
+    }
+
+    private fun thresholdForSensitivity(value: Float): Float {
+        val clamped = value.coerceIn(0.1f, 0.9f)
+        return (0.5f + (0.5f - clamped) * 0.4f).coerceIn(0.25f, 0.75f)
     }
 
     private fun onWakeWordDetected() {
@@ -594,58 +695,25 @@ class AssistantService : Service() {
             ),
         )
         turnActive = true
-        stopPorcupine()
+        pauseWakeWord()
         beginCapture()
     }
 
-    private fun releasePorcupine() {
-        val manager = porcupineManager ?: return
-        porcupineManager = null
+    private fun releaseWakeWordEngine() {
+        val engine = wakeWordEngine ?: return
+        wakeWordEngine = null
         try {
-            manager.stop()
-        } catch (_: Exception) {
-            // Best effort: the engine may already be stopped.
-        }
-        try {
-            manager.delete()
-        } catch (_: Exception) {
-            // Native resources may already be released.
+            engine.release()
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not release wake word engine (${error.javaClass.simpleName})")
         }
     }
 
-    private fun stopPorcupine() {
+    private fun pauseWakeWord() {
         try {
-            porcupineManager?.stop()
+            wakeWordEngine?.stop()
         } catch (error: Exception) {
             Log.w(TAG, "Could not pause wake word (${error.javaClass.simpleName})")
-        }
-    }
-
-    private fun wakeWordError(error: PorcupineException): Pair<String, String> {
-        val detail = error.message.orEmpty().lowercase(Locale.ROOT)
-        return when {
-            detail.contains("access key") ||
-                detail.contains("invalid key") ||
-                detail.contains("key is invalid") ||
-                detail.contains("unauthorized") -> "accessKeyRejected" to
-                "Picovoice rejected the access key. Check the key and its allowed package name."
-
-            detail.contains("limit") -> "activationLimit" to
-                "The Picovoice activation limit has been reached."
-
-            detail.contains("throttl") -> "activationThrottled" to
-                "Picovoice is throttling this device. Try again later."
-
-            detail.contains("refused") -> "activationRefused" to
-                "Picovoice refused this device. Check the access key."
-
-            detail.contains("microphone") ||
-                detail.contains("audio") ||
-                detail.contains("record") -> "microphoneBusy" to
-                "The microphone is unavailable. Close other recording apps and try again."
-
-            else -> "wakeWordStartFailed" to
-                "Wake-word listening could not start. Try again."
         }
     }
 
@@ -655,7 +723,10 @@ class AssistantService : Service() {
 
     private fun beginCapture() {
         if (isStopping) return
+        captureAttemptId++
         captureCancelled = false
+        captureStopRequested = false
+        noSpeechRetries = 0
         turnActive = true
         lastPartial = ""
         preferOffline = true
@@ -666,7 +737,42 @@ class AssistantService : Service() {
             if (state == STATE_CAPTURING && !isStopping) {
                 startSpeechRecognizer(preferOffline = true)
             }
-        }, 250L)
+        }, ACTIVATION_SETTLE_MS)
+    }
+
+    /**
+     * Android's speech recognizers expect a region-qualified BCP-47 tag for
+     * on-device language packs. Profiles store short tags such as `en`, so
+     * fill in the device region (en -> en-US) when it is missing.
+     */
+    private fun resolvedSpeechLocale(): String {
+        val requested = localeTag.trim()
+        val locale = if (requested.isEmpty()) {
+            Locale.getDefault()
+        } else {
+            Locale.forLanguageTag(requested)
+        }
+        if (locale.language.isBlank()) return Locale.getDefault().toLanguageTag()
+        if (locale.country.isNotBlank() || locale.script.isNotBlank()) {
+            return locale.toLanguageTag()
+        }
+        val defaultLocale = Locale.getDefault()
+        val region = when {
+            defaultLocale.language.equals(locale.language, ignoreCase = true) &&
+                defaultLocale.country.isNotBlank() -> defaultLocale.country
+            locale.language.equals("en", ignoreCase = true) -> "US"
+            locale.language.equals("hi", ignoreCase = true) -> "IN"
+            else -> ""
+        }
+        return if (region.isBlank()) {
+            locale.toLanguageTag()
+        } else {
+            Locale.Builder()
+                .setLanguage(locale.language)
+                .setRegion(region)
+                .build()
+                .toLanguageTag()
+        }
     }
 
     private fun startSpeechRecognizer(preferOffline: Boolean) {
@@ -693,7 +799,8 @@ class AssistantService : Service() {
             return
         }
         speechRecognizer = recognizer
-        recognizer.setRecognitionListener(recognitionListener)
+        val attemptId = ++captureAttemptId
+        recognizer.setRecognitionListener(createRecognitionListener(attemptId))
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
@@ -702,22 +809,22 @@ class AssistantService : Service() {
             )
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE,
-                localeTag.ifBlank { Locale.getDefault().toLanguageTag() },
+                resolvedSpeechLocale(),
             )
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                1_500L,
+                SPEECH_SILENCE_MS,
             )
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                1_500L,
+                SPEECH_SILENCE_MS,
             )
             putExtra(
                 RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
-                800L,
+                SPEECH_MIN_LISTEN_MS,
             )
         }
 
@@ -734,6 +841,7 @@ class AssistantService : Service() {
             return
         }
         mainHandler.removeCallbacks(captureTimeout)
+        recognizerStartedAt = SystemClock.elapsedRealtime()
         mainHandler.postDelayed(captureTimeout, captureTimeoutMs)
     }
 
@@ -780,6 +888,7 @@ class AssistantService : Service() {
     fun stopCaptureEarly() {
         mainHandler.post {
             if (state != STATE_CAPTURING) return@post
+            captureStopRequested = true
             try {
                 speechRecognizer?.stopListening()
             } catch (_: Exception) {
@@ -815,6 +924,7 @@ class AssistantService : Service() {
     }
 
     private fun destroySpeechRecognizer() {
+        captureAttemptId++
         val recognizer = speechRecognizer ?: return
         speechRecognizer = null
         try {
@@ -839,6 +949,24 @@ class AssistantService : Service() {
         else -> false
     }
 
+    private fun noSpeechDetected(error: Int, partial: String): Boolean {
+        if (partial.isNotEmpty()) return false
+        return when (error) {
+            SpeechRecognizer.ERROR_NO_MATCH,
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+            SpeechRecognizer.ERROR_CLIENT -> true
+            else -> false
+        }
+    }
+
+    private fun canRetryNoSpeech(): Boolean {
+        if (captureStopRequested || !turnActive || isStopping) return false
+        if (noSpeechRetries >= NO_SPEECH_RETRY_LIMIT) return false
+        if (recognizerStartedAt == 0L) return false
+        val sessionMs = SystemClock.elapsedRealtime() - recognizerStartedAt
+        return sessionMs in 0 until NO_SPEECH_EARLY_END_MS
+    }
+
     private fun firstResult(bundle: Bundle?): String? {
         val values = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
         return values?.firstOrNull { it.isNotBlank() }?.trim()
@@ -848,6 +976,7 @@ class AssistantService : Service() {
         "noSpeech" -> "I didn't hear anything. Tap Talk and try again."
         "sttUnavailable" -> "Speech recognition isn't available. Type your command instead."
         "sttNetwork" -> "Speech recognition needs a connection on this device."
+        "sttLanguage" -> "English speech isn't installed on this device. Download the offline speech pack in Google settings or type your command."
         "sttBusy" -> "Speech recognition is busy. Try again in a moment."
         "microphoneBusy" -> "The microphone is busy. Close other recording apps and try again."
         "microphonePermission" -> "Microphone permission is required."
@@ -867,7 +996,7 @@ class AssistantService : Service() {
     fun beginTurn(): Boolean {
         if (state != STATE_LISTENING) return false
         turnActive = true
-        stopPorcupine()
+        pauseWakeWord()
         setState(STATE_THINKING)
         mainHandler.removeCallbacks(turnTimeout)
         mainHandler.postDelayed(turnTimeout, 120_000L)
@@ -898,6 +1027,8 @@ class AssistantService : Service() {
             mainHandler.removeCallbacks(turnTimeout)
             captureCancelled = true
             cancelCaptureInternal()
+            followUpAfterPlayback = false
+            playbackPending = false
             stopAudioInternal()
             turnActive = false
             if (continuous && !isStopping) {
@@ -908,12 +1039,14 @@ class AssistantService : Service() {
         }
     }
 
-    fun playAudio(bytes: ByteArray, mimeType: String): Boolean {
+    fun playAudio(bytes: ByteArray, mimeType: String, followUp: Boolean = false): Boolean {
         if (bytes.isEmpty()) return false
         mainHandler.post {
+            playbackPending = true
+            followUpAfterPlayback = followUp
             mainHandler.removeCallbacks(turnTimeout)
             if (state == STATE_LISTENING) {
-                stopPorcupine()
+                pauseWakeWord()
                 setState(STATE_THINKING)
             }
             val extension = if (mimeType.contains("wav", ignoreCase = true)) "wav" else "mp3"
@@ -935,6 +1068,8 @@ class AssistantService : Service() {
     fun stopAudioPlayback() {
         mainHandler.post {
             if (state == STATE_SPEAKING) {
+                followUpAfterPlayback = false
+                playbackPending = false
                 stopAudioInternal()
                 resumeAfterTurn()
             }
@@ -971,7 +1106,18 @@ class AssistantService : Service() {
                 AssistantBridge.sendEvent(
                     mapOf("type" to "playback", "status" to "completed"),
                 )
-                resumeAfterTurn()
+                val wantsFollowUp = followUpAfterPlayback
+                followUpAfterPlayback = false
+                playbackPending = false
+                Log.i(TAG, "Playback completed (followUp=$wantsFollowUp)")
+                if (wantsFollowUp && turnActive && !isStopping) {
+                    // The assistant asked a question or is waiting for more
+                    // details; reopen the mic for the answer instead of
+                    // dropping back to wake-word detection.
+                    beginCapture()
+                } else {
+                    resumeAfterTurn()
+                }
             }
             player.setOnErrorListener { failed, _, _ ->
                 failed.release()
@@ -998,6 +1144,8 @@ class AssistantService : Service() {
     }
 
     private fun onPlaybackError() {
+        followUpAfterPlayback = false
+        playbackPending = false
         AssistantBridge.sendEvent(
             mapOf("type" to "playback", "status" to "error"),
         )
@@ -1081,6 +1229,7 @@ class AssistantService : Service() {
 
     private fun resumeAfterTurn() {
         turnActive = false
+        followUpAfterPlayback = false
         mainHandler.removeCallbacks(turnTimeout)
         if (isStopping) return
         if (continuous) {
@@ -1088,10 +1237,24 @@ class AssistantService : Service() {
             mainHandler.postDelayed({
                 if (isStopping || state != STATE_LISTENING) return@postDelayed
                 try {
-                    porcupineManager?.start()
-                } catch (error: PorcupineException) {
-                    val (code, message) = wakeWordError(error)
-                    failAndStop(code, message, clearEnabled = true)
+                    startWakeWordEngine()
+                } catch (error: OpenWakeWordEngine.WakeWordException) {
+                    AssistantBridge.sendEvent(
+                        mapOf(
+                            "type" to "model",
+                            "profileId" to profileId,
+                            "status" to "unavailable",
+                            "message" to error.message,
+                        ),
+                    )
+                    failAndStop(error.code, error.message, clearEnabled = true)
+                } catch (error: Exception) {
+                    Log.w(TAG, "Wake-word resume failed (${error.javaClass.simpleName})")
+                    failAndStop(
+                        "wakeWordStartFailed",
+                        "Wake-word listening could not start. Try again.",
+                        clearEnabled = true,
+                    )
                 }
             }, 350L)
         } else {
@@ -1208,6 +1371,13 @@ class AssistantService : Service() {
 
     companion object {
         private const val TAG = "AssistantService"
+        private const val ONLINE_RETRY_DELAY_MS = 400L
+        private const val ACTIVATION_SETTLE_MS = 400L
+        private const val SPEECH_SILENCE_MS = 1_800
+        private const val SPEECH_MIN_LISTEN_MS = 4_000
+        private const val NO_SPEECH_RETRY_LIMIT = 3
+        private const val NO_SPEECH_RETRY_DELAY_MS = 150L
+        private const val NO_SPEECH_EARLY_END_MS = 2_500L
 
         const val ACTION_START_LISTENING =
             "com.taskflow.taskflow_mobile.action.START_LISTENING"
@@ -1219,7 +1389,6 @@ class AssistantService : Service() {
 
         const val EXTRA_PROFILE_ID = "profile_id"
         const val EXTRA_KEYWORD = "keyword"
-        const val EXTRA_ACCESS_KEY = "access_key"
         const val EXTRA_LOCALE = "locale"
         const val EXTRA_SENSITIVITY = "sensitivity"
         const val EXTRA_TIMEOUT_MS = "timeout_ms"
@@ -1256,8 +1425,8 @@ class AssistantService : Service() {
             return mapOf(
                 "state" to (service?.state ?: STATE_OFF),
                 "continuous" to (service?.continuous ?: false),
-                "profileId" to (service?.profileId ?: prefs.getString(KEY_PROFILE, "magnus")),
-                "keyword" to (service?.keyword ?: prefs.getString(KEY_KEYWORD, "Magnus")),
+                "profileId" to (service?.profileId ?: prefs.getString(KEY_PROFILE, WakeWordModelStore.DEFAULT_PROFILE)),
+                "keyword" to (service?.keyword ?: prefs.getString(KEY_KEYWORD, WakeWordModelStore.KEYWORD)),
                 "microphoneGranted" to hasMicrophonePermission(context),
                 "speechRecognitionAvailable" to speechRecognitionAvailable(context),
                 "enabledPreference" to prefs.getBoolean(KEY_ENABLED, false),

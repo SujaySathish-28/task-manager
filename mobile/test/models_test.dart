@@ -6,17 +6,17 @@ import 'package:taskflow_mobile/core/utils/wake_word_profiles.dart';
 
 void main() {
   group('AssistantProfile', () {
-    test('parses defaults and supported wake words', () {
+    test('parses defaults and normalizes legacy wake words to Jarvis', () {
       final profile = AssistantProfile.fromJson(const {
         'displayName': 'Ada',
         'wakeWordProfile': 'nova',
-        'supportedWakeWords': ['nova', 'magnus'],
+        'supportedWakeWords': ['jarvis'],
         'notificationPreferences': {'todoNudges': true},
       });
 
       expect(profile.displayName, 'Ada');
-      expect(profile.wakeWordProfile, 'nova');
-      expect(profile.supportedWakeWords, ['nova', 'magnus']);
+      expect(profile.wakeWordProfile, 'jarvis');
+      expect(profile.supportedWakeWords, ['jarvis']);
       expect(profile.voiceEnabled, isTrue);
       expect(profile.onboardingCompleted, isFalse);
       expect(profile.notificationPreferences.taskReminders, isTrue);
@@ -25,15 +25,15 @@ void main() {
 
     test('renaming the assistant does not change the wake word', () {
       final profile = AssistantProfile.fromJson(const {
-        'displayName': 'Magnus',
-        'wakeWordProfile': 'athena',
+        'displayName': 'Jarvis',
+        'wakeWordProfile': 'jarvis',
       });
 
       final renamed = profile.copyWith(displayName: 'Orion');
 
       expect(renamed.displayName, 'Orion');
-      expect(renamed.wakeWordProfile, 'athena');
-      expect(wakeWordLabel(renamed.wakeWordProfile), 'Athena');
+      expect(renamed.wakeWordProfile, 'jarvis');
+      expect(wakeWordLabel(renamed.wakeWordProfile), 'Hey Jarvis');
     });
 
     test('notification preferences copyWith only changes one value', () {

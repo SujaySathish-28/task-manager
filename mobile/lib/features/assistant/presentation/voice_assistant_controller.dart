@@ -15,34 +15,71 @@ import '../../../core/utils/wake_word_profiles.dart';
 import '../data/voice_api.dart';
 import '../data/voice_platform.dart';
 
-enum VoiceAssistantPhase { off, starting, listening, capturing, thinking, speaking }
+enum VoiceAssistantPhase {
+  off,
+  starting,
+  listening,
+  capturing,
+  thinking,
+  speaking,
+}
 
 enum VoiceTurnRole { user, assistant, system }
 
 class VoiceTurn {
-  VoiceTurn({
-    required this.role,
-    required this.text,
-    DateTime? createdAt,
-  }) : createdAt = createdAt ?? DateTime.now();
+  VoiceTurn({required this.role, required this.text, DateTime? createdAt})
+    : createdAt = createdAt ?? DateTime.now();
 
   final VoiceTurnRole role;
   final String text;
   final DateTime createdAt;
 }
 
+enum DeviceConfirmationKind { call, uninstall }
+
+/// A confirmed device operation waiting for the user to approve in the UI.
+class PendingDeviceConfirmation {
+  const PendingDeviceConfirmation({
+    required this.kind,
+    required this.title,
+    required this.description,
+    this.name,
+    this.phoneNumber,
+    this.packageName,
+  });
+
+  final DeviceConfirmationKind kind;
+  final String title;
+  final String description;
+  final String? name;
+  final String? phoneNumber;
+  final String? packageName;
+}
+
+/// Contact search results shown as a list, optionally to pick a call target.
+class ContactChoices {
+  const ContactChoices({
+    required this.query,
+    required this.contacts,
+    required this.forCalling,
+  });
+
+  final String query;
+  final List<ContactCandidate> contacts;
+  final bool forCalling;
+}
+
 /// Orchestrates the on-device voice pipeline with the existing voice service.
 ///
-/// The native service owns microphone access, Porcupine, speech recognition,
-/// and playback. This controller owns conversation state and calls
-/// `/voice/chat`, `/voice/chat/confirm`, and `/voice/speak`.
+/// The native service owns microphone access, openWakeWord detection, speech
+/// recognition, and playback. This controller owns conversation state and
+/// calls `/voice/chat`, `/voice/chat/confirm`, and `/voice/speak`.
 class VoiceAssistantController extends ChangeNotifier {
   VoiceAssistantController({
     required VoicePlatform platform,
     required VoiceApi api,
     required VoicePermissions permissions,
     TimezoneService? timezoneService,
-    this.porcupineAccessKey = AppConfig.porcupineAccessKey,
     this.captureTimeout = AppConfig.wakeWordCaptureTimeout,
     this.sensitivity = AppConfig.wakeWordSensitivity,
   }) : _platform = platform,
@@ -59,7 +96,6 @@ class VoiceAssistantController extends ChangeNotifier {
   final VoiceApi _api;
   final VoicePermissions _permissions;
   final TimezoneService _timezoneService;
-  final String porcupineAccessKey;
   final Duration captureTimeout;
   final double sensitivity;
 
@@ -69,6 +105,8 @@ class VoiceAssistantController extends ChangeNotifier {
   WakeWordModelState _modelStatus = const WakeWordModelState.unknown();
   final List<VoiceTurn> _turns = [];
   PendingVoiceConfirmation? _pending;
+  PendingDeviceConfirmation? _deviceConfirmation;
+  ContactChoices? _contactChoices;
   DateTime? _lastWakeAt;
   String? _timezone;
   String? _error;
@@ -80,7 +118,6 @@ class VoiceAssistantController extends ChangeNotifier {
   bool _speechRecognitionAvailable = true;
   bool _continuous = false;
   bool _sending = false;
-  bool _provisioning = false;
   bool _toggleInFlight = false;
   bool _disposed = false;
   int _generation = 0;
@@ -89,7 +126,10 @@ class VoiceAssistantController extends ChangeNotifier {
 
   AssistantProfile? get profile => _profile;
   String get displayName => _profile?.displayName ?? 'Assistant';
-  String get keyword => wakeWordLabel(_profile?.wakeWordProfile ?? '');
+  String get keyword =>
+      wakeWordLabel(normalizeWakeWordProfile(_profile?.wakeWordProfile));
+  String get wakeWordProfile =>
+      normalizeWakeWordProfile(_profile?.wakeWordProfile);
   String get locale {
     final language = _profile?.voiceLanguage.trim() ?? '';
     return language.isEmpty ? 'en' : language;
@@ -100,23 +140,23 @@ class VoiceAssistantController extends ChangeNotifier {
   bool get microphoneGranted => _microphoneGranted;
   bool get speechRecognitionAvailable => _speechRecognitionAvailable;
   bool get continuous => _continuous;
-  bool get provisioning => _provisioning;
   bool get sending => _sending;
-  bool get hasAccessKey => porcupineAccessKey.trim().isNotEmpty;
   bool get modelReady => _modelStatus.isReady;
   bool get canUseVoice => _profile?.voiceEnabled ?? false;
-  bool get canUseReplies => canUseVoice && (_profile?.voiceRepliesEnabled ?? false);
+  bool get canUseReplies =>
+      canUseVoice && (_profile?.voiceRepliesEnabled ?? false);
   WakeWordModelState get modelStatus => _modelStatus;
   String? get error => _error;
   String? get notice => _notice;
   String get partialTranscript => _partial;
   DateTime? get lastWakeAt => _lastWakeAt;
   PendingVoiceConfirmation? get pendingConfirmation => _pending;
+  PendingDeviceConfirmation? get deviceConfirmation => _deviceConfirmation;
+  ContactChoices? get contactChoices => _contactChoices;
   List<VoiceTurn> get turns => List.unmodifiable(_turns);
 
   bool get busy =>
       _sending ||
-      _provisioning ||
       _phase == VoiceAssistantPhase.starting ||
       _phase == VoiceAssistantPhase.capturing ||
       _phase == VoiceAssistantPhase.thinking ||
@@ -136,7 +176,8 @@ class VoiceAssistantController extends ChangeNotifier {
     try {
       final snapshot = await _platform.getStatus();
       _applySnapshot(snapshot);
-      if (snapshot.enabledPreference && snapshot.state == VoiceRuntimeState.off) {
+      if (snapshot.enabledPreference &&
+          snapshot.state == VoiceRuntimeState.off) {
         _notice = 'Wake-word listening is paused. Start it again to resume.';
       }
     } on VoicePlatformException catch (error) {
@@ -168,8 +209,11 @@ class VoiceAssistantController extends ChangeNotifier {
       return;
     }
 
-    final wakeWordChanged = previous?.wakeWordProfile != profile.wakeWordProfile;
-    final voiceWasDisabled = previous?.voiceEnabled == true && !profile.voiceEnabled;
+    final wakeWordChanged =
+        normalizeWakeWordProfile(previous?.wakeWordProfile) !=
+        normalizeWakeWordProfile(profile.wakeWordProfile);
+    final voiceWasDisabled =
+        previous?.voiceEnabled == true && !profile.voiceEnabled;
     _notify();
 
     if (wakeWordChanged) {
@@ -189,8 +233,7 @@ class VoiceAssistantController extends ChangeNotifier {
     }
     try {
       _modelStatus = await _platform.getModelStatus(
-        profileId: profile.wakeWordProfile,
-        keyword: keyword,
+        profileId: normalizeWakeWordProfile(profile.wakeWordProfile),
       );
     } on VoicePlatformException catch (error) {
       _modelStatus = WakeWordModelState(
@@ -224,13 +267,6 @@ class VoiceAssistantController extends ChangeNotifier {
       _notify();
       return false;
     }
-    if (!hasAccessKey) {
-      _error =
-          'Wake-word listening needs a Picovoice access key. Rebuild with '
-          '--dart-define=PORCUPINE_ACCESS_KEY=… or use Talk now.';
-      _notify();
-      return false;
-    }
     if (_phase == VoiceAssistantPhase.listening) return true;
 
     _toggleInFlight = true;
@@ -250,8 +286,14 @@ class VoiceAssistantController extends ChangeNotifier {
       await _permissions.ensureNotifications();
 
       if (!_modelStatus.isReady) {
-        final ready = await provisionWakeWord();
-        if (!ready) return false;
+        await refreshModelStatus();
+      }
+      if (!_modelStatus.isReady) {
+        _error =
+            _modelStatus.message ??
+            'The on-device wake-word model is unavailable in this build.';
+        _notify();
+        return false;
       }
 
       _phase = VoiceAssistantPhase.starting;
@@ -259,9 +301,8 @@ class VoiceAssistantController extends ChangeNotifier {
       _notice = null;
       _notify();
       await _platform.startListening(
-        profileId: profile.wakeWordProfile,
+        profileId: wakeWordProfile,
         keyword: keyword,
-        accessKey: porcupineAccessKey,
         locale: locale,
         captureTimeout: captureTimeout,
         sensitivity: sensitivity,
@@ -320,13 +361,11 @@ class VoiceAssistantController extends ChangeNotifier {
       _notify();
       return false;
     }
-    if (
-        _phase == VoiceAssistantPhase.starting ||
+    if (_phase == VoiceAssistantPhase.starting ||
         _phase == VoiceAssistantPhase.capturing ||
         _phase == VoiceAssistantPhase.thinking ||
         _phase == VoiceAssistantPhase.speaking ||
-        _sending ||
-        _provisioning) {
+        _sending) {
       return false;
     }
 
@@ -334,14 +373,15 @@ class VoiceAssistantController extends ChangeNotifier {
       final granted = await _permissions.ensureMicrophone();
       _microphoneGranted = granted;
       if (!granted) {
-        _error =
-            'Microphone access is required. Allow it in Android Settings and try again.';
+        _error = 'Microphone access is required. Allow it in Android Settings and try again.';
         _notify();
         return false;
       }
       _error = null;
       _notice = null;
       _pending = null;
+      _deviceConfirmation = null;
+      _contactChoices = null;
       _partial = '';
       _phase = VoiceAssistantPhase.capturing;
       _notify();
@@ -351,13 +391,17 @@ class VoiceAssistantController extends ChangeNotifier {
       );
       return true;
     } on VoicePlatformException catch (error) {
-      _phase = _continuous ? VoiceAssistantPhase.listening : VoiceAssistantPhase.off;
+      _phase = _continuous
+          ? VoiceAssistantPhase.listening
+          : VoiceAssistantPhase.off;
       _error = error.code == 'microphone_permission'
           ? 'Microphone access is required to talk to the assistant.'
           : error.message;
       return false;
     } catch (_) {
-      _phase = _continuous ? VoiceAssistantPhase.listening : VoiceAssistantPhase.off;
+      _phase = _continuous
+          ? VoiceAssistantPhase.listening
+          : VoiceAssistantPhase.off;
       _error = 'The microphone could not start. Please try again.';
       return false;
     } finally {
@@ -399,9 +443,8 @@ class VoiceAssistantController extends ChangeNotifier {
     final bounded = transcript.length > 2000
         ? transcript.substring(0, 2000)
         : transcript;
-    if (_sending || _provisioning) return;
-    if (
-        _phase == VoiceAssistantPhase.capturing ||
+    if (_sending) return;
+    if (_phase == VoiceAssistantPhase.capturing ||
         _phase == VoiceAssistantPhase.thinking ||
         _phase == VoiceAssistantPhase.speaking) {
       return;
@@ -411,6 +454,8 @@ class VoiceAssistantController extends ChangeNotifier {
     _error = null;
     _notice = null;
     _pending = null;
+    _deviceConfirmation = null;
+    _contactChoices = null;
     _partial = '';
     _turns.add(VoiceTurn(role: VoiceTurnRole.user, text: bounded));
     _sending = true;
@@ -429,9 +474,11 @@ class VoiceAssistantController extends ChangeNotifier {
   Future<void> confirmPending() async {
     final pending = _pending;
     final profile = _profile;
-    if (pending == null || profile == null || _sending || _provisioning) return;
+    if (pending == null || profile == null || _sending) return;
 
     _pending = null;
+    _deviceConfirmation = null;
+    _contactChoices = null;
     _sending = true;
     _error = null;
     _notice = null;
@@ -451,7 +498,11 @@ class VoiceAssistantController extends ChangeNotifier {
       _turns.add(VoiceTurn(role: VoiceTurnRole.assistant, text: result.reply));
       _sending = false;
       _notify();
-      final spoke = await _speak(result.reply, result.language ?? locale, generation);
+      final spoke = await _speak(
+        result.reply,
+        result.language ?? locale,
+        generation,
+      );
       if (!spoke) await _finishTurn();
     } on ApiException catch (error) {
       if (_isStale(generation)) return;
@@ -475,65 +526,97 @@ class VoiceAssistantController extends ChangeNotifier {
     _notify();
   }
 
-  Future<bool> provisionWakeWord() async {
-    final profile = _profile;
-    if (profile == null || _provisioning) return false;
-    if (!hasAccessKey) {
-      _error =
-          'A Picovoice access key is required to prepare a custom wake word.';
-      _notify();
-      return false;
-    }
-    if (_modelStatus.isReady) return true;
-
-    _provisioning = true;
-    _error = null;
-    _notice = 'Preparing “$keyword”. This can take a moment…';
+  /// Picks one of several matching contacts before showing call confirmation.
+  void selectContactForCall(ContactCandidate contact) {
+    final choices = _contactChoices;
+    if (choices == null || !choices.forCalling) return;
+    _contactChoices = null;
+    _deviceConfirmation = PendingDeviceConfirmation(
+      kind: DeviceConfirmationKind.call,
+      title: 'Confirm call',
+      description: 'Open the dialer for ${contact.name} at ${contact.number}?',
+      name: contact.name,
+      phoneNumber: contact.number,
+    );
+    _notice = null;
     _notify();
+  }
+
+  void dismissContactChoices() {
+    if (_contactChoices == null) return;
+    _contactChoices = null;
+    _notice = 'Contact selection cancelled.';
+    _notify();
+  }
+
+  void dismissDeviceConfirmation() {
+    if (_deviceConfirmation == null) return;
+    _deviceConfirmation = null;
+    _notice = 'Action not confirmed.';
+    _notify();
+  }
+
+  /// Runs a confirmed call or uninstall request through the native layer.
+  ///
+  /// Calls open the system dialer with the number filled in, and uninstalls
+  /// open Android's own confirmation screen; neither happens silently.
+  Future<void> confirmDeviceConfirmation() async {
+    final pending = _deviceConfirmation;
+    if (pending == null || _sending) return;
+
+    _deviceConfirmation = null;
+    _contactChoices = null;
+    _sending = true;
+    _error = null;
+    _notice = null;
+    _phase = VoiceAssistantPhase.thinking;
+    final generation = ++_generation;
+    _notify();
+
     try {
-      _modelStatus = await _platform.provisionModel(
-        profileId: profile.wakeWordProfile,
-        keyword: keyword,
-        accessKey: porcupineAccessKey,
-      );
-      if (!_modelStatus.isReady) {
-        _error = _modelStatus.message ?? 'The wake word could not be prepared.';
-        _notify();
-        return false;
-      }
-      _notice = '“$keyword” is ready.';
-      _notify();
-      return true;
-    } on VoicePlatformException catch (error) {
-      _modelStatus = WakeWordModelState(
-        status: WakeWordModelStatus.failed,
-        message: error.message,
-      );
-      _error = error.message;
-      _notify();
-      return false;
+      await _platform.beginTurn();
     } catch (_) {
-      _modelStatus = const WakeWordModelState(
-        status: WakeWordModelStatus.failed,
-        message: 'The wake word could not be prepared.',
+      // Device actions still work when the native service is not running.
+    }
+
+    try {
+      if (pending.kind == DeviceConfirmationKind.call) {
+        await _platform.dialNumber(pending.phoneNumber ?? '');
+        if (_isStale(generation)) return;
+        await _deliverDeviceReply(
+          'Opening the dialer for ${pending.name ?? 'that contact'}.',
+          generation,
+        );
+      } else {
+        await _platform.requestUninstall(pending.packageName ?? '');
+        if (_isStale(generation)) return;
+        await _deliverDeviceReply(
+          'Android is asking you to confirm uninstalling '
+          '${pending.name ?? 'that app'}.',
+          generation,
+        );
+      }
+    } on VoicePlatformException catch (error) {
+      if (_isStale(generation)) return;
+      await _deliverDeviceReply(error.message, generation);
+    } catch (_) {
+      if (_isStale(generation)) return;
+      await _deliverDeviceReply(
+        'The assistant could not complete that action.',
+        generation,
       );
-      _error = 'The wake word could not be prepared. Please try again.';
-      _notify();
-      return false;
-    } finally {
-      _provisioning = false;
-      _notify();
     }
   }
 
   Future<void> reset() async {
     _generation++;
     _sending = false;
-    _provisioning = false;
     _continuous = false;
     _phase = VoiceAssistantPhase.off;
     _turns.clear();
     _pending = null;
+    _deviceConfirmation = null;
+    _contactChoices = null;
     _partial = '';
     _error = null;
     _notice = null;
@@ -563,9 +646,16 @@ class VoiceAssistantController extends ChangeNotifier {
   }
 
   void clearConversation() {
-    if (_turns.isEmpty && _pending == null) return;
+    if (_turns.isEmpty &&
+        _pending == null &&
+        _deviceConfirmation == null &&
+        _contactChoices == null) {
+      return;
+    }
     _turns.clear();
     _pending = null;
+    _deviceConfirmation = null;
+    _contactChoices = null;
     _notice = null;
     _notify();
   }
@@ -584,7 +674,9 @@ class VoiceAssistantController extends ChangeNotifier {
     if (_disposed) return;
     if (!canUseVoice) return;
     if (!_modelStatus.isReady) {
-      _notice = 'Start a conversation to prepare the new wake word.';
+      _notice =
+          _modelStatus.message ??
+          'The on-device wake-word model is unavailable in this build.';
       _notify();
       return;
     }
@@ -617,6 +709,8 @@ class VoiceAssistantController extends ChangeNotifier {
         _notice = null;
         _partial = '';
         _pending = null;
+        _deviceConfirmation = null;
+        _contactChoices = null;
         _notify();
       case VoicePartialEvent(:final text):
         _partial = text;
@@ -634,8 +728,8 @@ class VoiceAssistantController extends ChangeNotifier {
         });
         if (status == 'ready' || status == 'builtIn') {
           unawaited(refreshModelStatus());
-        } else if (status == 'failed') {
-          _error = message ?? 'The wake word could not be prepared.';
+        } else if (status == 'failed' || status == 'unavailable') {
+          _error = message ?? 'The on-device wake-word model is unavailable.';
         } else if (message != null) {
           _notice = message;
         }
@@ -658,7 +752,8 @@ class VoiceAssistantController extends ChangeNotifier {
 
   void _applySnapshot(VoicePlatformSnapshot snapshot) {
     _phase = _phaseFromRuntime(snapshot.state);
-    _continuous = snapshot.continuous && snapshot.state != VoiceRuntimeState.off;
+    _continuous =
+        snapshot.continuous && snapshot.state != VoiceRuntimeState.off;
     _microphoneGranted = snapshot.microphoneGranted;
     _speechRecognitionAvailable = snapshot.speechRecognitionAvailable;
     if (snapshot.state == VoiceRuntimeState.off) {
@@ -685,6 +780,8 @@ class VoiceAssistantController extends ChangeNotifier {
     _error = null;
     _notice = null;
     _pending = null;
+    _deviceConfirmation = null;
+    _contactChoices = null;
     _partial = '';
     _turns.add(VoiceTurn(role: VoiceTurnRole.user, text: transcript));
     _sending = true;
@@ -707,15 +804,33 @@ class VoiceAssistantController extends ChangeNotifier {
         language: locale,
       );
       if (_isStale(generation)) return;
+      if (result.pendingDeviceAction != null) {
+        _notice = null;
+        _notify();
+        await _handleDeviceAction(
+          result.pendingDeviceAction!,
+          result.language ?? locale,
+          generation,
+        );
+        return;
+      }
       _turns.add(VoiceTurn(role: VoiceTurnRole.assistant, text: result.reply));
       _pending = result.pendingConfirmation;
       _sending = false;
       _notice = null;
       _notify();
 
-      final spoke = await _speak(result.reply, result.language ?? locale, generation);
+      final spoke = await _speak(
+        result.reply,
+        result.language ?? locale,
+        generation,
+      );
       if (!spoke) {
-        await _finishTurn();
+        if (_replyExpectsFollowUp(result.reply)) {
+          await _startFollowUpCapture(generation);
+        } else {
+          await _finishTurn();
+        }
       }
     } on ApiException catch (error) {
       if (_isStale(generation)) return;
@@ -732,9 +847,301 @@ class VoiceAssistantController extends ChangeNotifier {
     }
   }
 
+  Future<void> _handleDeviceAction(
+    PendingDeviceAction action,
+    String language,
+    int generation,
+  ) async {
+    final args = action.arguments;
+    switch (action.action) {
+      case 'open_application':
+        final appName = args['app_name']?.toString().trim() ?? '';
+        if (appName.isEmpty) {
+          await _deliverDeviceReply(
+            'I need an app name to open.',
+            generation,
+            language: language,
+          );
+          return;
+        }
+        try {
+          final app = await _platform.openApplication(appName);
+          if (_isStale(generation)) return;
+          await _deliverDeviceReply(
+            'Opening ${app.label}.',
+            generation,
+            language: language,
+          );
+        } on VoicePlatformException catch (error) {
+          if (_isStale(generation)) return;
+          await _deliverDeviceReply(
+            error.message,
+            generation,
+            language: language,
+          );
+        } catch (_) {
+          if (_isStale(generation)) return;
+          await _deliverDeviceReply(
+            'I could not open $appName on this device.',
+            generation,
+            language: language,
+          );
+        }
+        return;
+      case 'open_system_setting':
+        final setting = args['setting']?.toString().trim() ?? '';
+        if (setting.isEmpty) {
+          await _deliverDeviceReply(
+            'I need to know which settings screen to open.',
+            generation,
+            language: language,
+          );
+          return;
+        }
+        try {
+          await _platform.openSystemSetting(setting);
+          if (_isStale(generation)) return;
+          await _deliverDeviceReply(
+            'Opening ${_systemSettingLabel(setting)}.',
+            generation,
+            language: language,
+          );
+        } on VoicePlatformException catch (error) {
+          if (_isStale(generation)) return;
+          await _deliverDeviceReply(
+            error.message,
+            generation,
+            language: language,
+          );
+        } catch (_) {
+          if (_isStale(generation)) return;
+          await _deliverDeviceReply(
+            'I could not open that settings screen on this device.',
+            generation,
+            language: language,
+          );
+        }
+        return;
+      case 'find_contact':
+        await _resolveContactAction(
+          _contactNameFrom(args),
+          forCalling: false,
+          generation: generation,
+          language: language,
+        );
+        return;
+      case 'initiate_call':
+        await _resolveContactAction(
+          _contactNameFrom(args),
+          forCalling: true,
+          generation: generation,
+          language: language,
+        );
+        return;
+      case 'uninstall_application':
+        final appName = args['app_name']?.toString().trim() ?? '';
+        if (appName.isEmpty) {
+          await _deliverDeviceReply(
+            'I need an app name to uninstall.',
+            generation,
+            language: language,
+          );
+          return;
+        }
+        try {
+          final app = await _platform.findUninstallableApplication(appName);
+          if (_isStale(generation)) return;
+          _deviceConfirmation = PendingDeviceConfirmation(
+            kind: DeviceConfirmationKind.uninstall,
+            title: 'Confirm uninstall',
+            description:
+                'Uninstall ${app.label}? Android will ask you to confirm '
+                'before removing it.',
+            name: app.label,
+            packageName: app.packageName,
+          );
+          await _deliverDeviceReply(
+            'Uninstall ${app.label}? Android will ask you to confirm before '
+            'it is removed.',
+            generation,
+            language: language,
+          );
+        } on VoicePlatformException catch (error) {
+          if (_isStale(generation)) return;
+          await _deliverDeviceReply(
+            error.message,
+            generation,
+            language: language,
+          );
+        } catch (_) {
+          if (_isStale(generation)) return;
+          await _deliverDeviceReply(
+            'I could not prepare an uninstall for $appName.',
+            generation,
+            language: language,
+          );
+        }
+        return;
+      default:
+        await _deliverDeviceReply(
+          'That device action is not supported by this version of the app.',
+          generation,
+          language: language,
+        );
+        return;
+    }
+  }
+
+  String _contactNameFrom(Map<String, dynamic> args) {
+    return (args['contact_name'] ?? args['name'] ?? '').toString().trim();
+  }
+
+  Future<void> _resolveContactAction(
+    String name, {
+    required bool forCalling,
+    required int generation,
+    String? language,
+  }) async {
+    if (name.isEmpty) {
+      await _deliverDeviceReply(
+        'Please tell me which contact to look up.',
+        generation,
+        language: language,
+      );
+      return;
+    }
+    final granted = await _permissions.ensureContacts();
+    if (_isStale(generation)) return;
+    if (!granted) {
+      await _deliverDeviceReply(
+        'Contacts permission is needed to look up $name. Allow Contacts '
+        'access and try again.',
+        generation,
+        language: language,
+      );
+      return;
+    }
+    try {
+      final contacts = await _platform.searchContacts(name);
+      if (_isStale(generation)) return;
+      if (contacts.isEmpty) {
+        await _deliverDeviceReply(
+          'I couldn\'t find a contact named $name.',
+          generation,
+          language: language,
+        );
+        return;
+      }
+      if (!forCalling) {
+        if (contacts.length == 1) {
+          final contact = contacts.first;
+          await _deliverDeviceReply(
+            '${contact.name}: ${contact.number}.',
+            generation,
+            language: language,
+          );
+        } else {
+          _contactChoices = ContactChoices(
+            query: name,
+            contacts: contacts,
+            forCalling: false,
+          );
+          await _deliverDeviceReply(
+            'I found ${contacts.length} contacts named $name. Take a look '
+            'at the list.',
+            generation,
+            language: language,
+          );
+        }
+        return;
+      }
+      if (contacts.length == 1) {
+        final contact = contacts.first;
+        _deviceConfirmation = PendingDeviceConfirmation(
+          kind: DeviceConfirmationKind.call,
+          title: 'Confirm call',
+          description:
+              'Open the dialer for ${contact.name} at ${contact.number}?',
+          name: contact.name,
+          phoneNumber: contact.number,
+        );
+        await _deliverDeviceReply(
+          'I found ${contact.name} at ${contact.number}. Should I open the '
+          'dialer?',
+          generation,
+          language: language,
+        );
+      } else {
+        _contactChoices = ContactChoices(
+          query: name,
+          contacts: contacts,
+          forCalling: true,
+        );
+        await _deliverDeviceReply(
+          'I found ${contacts.length} contacts named $name. Which one '
+          'should I call?',
+          generation,
+          language: language,
+        );
+      }
+    } on VoicePlatformException catch (error) {
+      if (_isStale(generation)) return;
+      await _deliverDeviceReply(error.message, generation, language: language);
+    } catch (_) {
+      if (_isStale(generation)) return;
+      await _deliverDeviceReply(
+        'I couldn\'t look up your contacts. Please try again.',
+        generation,
+        language: language,
+      );
+    }
+  }
+
+  Future<void> _deliverDeviceReply(
+    String text,
+    int generation, {
+    String? language,
+  }) async {
+    if (_isStale(generation)) return;
+    _turns.add(VoiceTurn(role: VoiceTurnRole.assistant, text: text));
+    _sending = false;
+    _error = null;
+    _notify();
+    final spoke = await _speak(text, language ?? locale, generation);
+    if (!spoke) {
+      await _finishTurn();
+    }
+  }
+
+  String _systemSettingLabel(String key) {
+    return switch (key) {
+      'settings' => 'Settings',
+      'wifi' => 'Wi-Fi settings',
+      'bluetooth' => 'Bluetooth settings',
+      'location' => 'Location settings',
+      'sound' => 'Sound settings',
+      'display' => 'Display settings',
+      'battery' => 'battery settings',
+      'data_usage' => 'data usage settings',
+      'airplane_mode' => 'airplane mode settings',
+      'nfc' => 'NFC settings',
+      'device_info' => 'device info settings',
+      'security' => 'security settings',
+      'accessibility' => 'accessibility settings',
+      'apps' => 'app settings',
+      'notifications' => 'notification settings',
+      'date_time' => 'date and time settings',
+      'language' => 'language settings',
+      'storage' => 'storage settings',
+      _ => 'settings',
+    };
+  }
+
   Future<bool> _speak(String reply, String language, int generation) async {
     final profile = _profile;
-    if (profile == null || !profile.voiceEnabled || !profile.voiceRepliesEnabled) {
+    if (profile == null ||
+        !profile.voiceEnabled ||
+        !profile.voiceRepliesEnabled) {
       return false;
     }
     final text = speakableText(reply);
@@ -742,7 +1149,11 @@ class VoiceAssistantController extends ChangeNotifier {
     try {
       final audio = await _api.synthesizeSpeech(text, language: language);
       if (_isStale(generation)) return false;
-      await _platform.playAudio(audio.bytes, audio.mimeType);
+      await _platform.playAudio(
+        audio.bytes,
+        audio.mimeType,
+        followUp: _replyExpectsFollowUp(reply),
+      );
       return true;
     } on ApiException catch (error) {
       if (!_isStale(generation)) {
@@ -762,6 +1173,41 @@ class VoiceAssistantController extends ChangeNotifier {
         _notify();
       }
       return false;
+    }
+  }
+
+  /// Whether the assistant's reply is a question or invitation that expects a
+  /// spoken answer. The native service keeps the mic open after playback for
+  /// these so multi-turn requests (for example, creating a task with missing
+  /// details) do not require the wake word again.
+  bool _replyExpectsFollowUp(String reply) {
+    final text = reply.trim().toLowerCase();
+    if (text.isEmpty) return false;
+    if (text.contains('?') || text.contains('？')) return true;
+    const invitations = [
+      'let me know if',
+      'let me know whether',
+      "if you'd like me to",
+      'would you like me to',
+      'do you want me to',
+      'should i ',
+      'shall i ',
+      'tell me the',
+      'tell me what',
+      'please provide',
+      'please tell me',
+    ];
+    return invitations.any(text.contains);
+  }
+
+  Future<void> _startFollowUpCapture(int generation) async {
+    if (_isStale(generation)) return;
+    try {
+      await _platform.startFollowUpCapture(captureTimeout: captureTimeout);
+      _phase = VoiceAssistantPhase.capturing;
+      _notify();
+    } catch (_) {
+      await _finishTurn();
     }
   }
 

@@ -219,8 +219,7 @@ class _WakeWordCard extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final voice = context.watch<VoiceAssistantController>();
-    final canToggle =
-        profile.voiceEnabled && !voice.provisioning && voice.platformSupported;
+    final canToggle = profile.voiceEnabled && voice.platformSupported;
     return SectionCard(
       padding: const EdgeInsets.fromLTRB(18, 4, 18, 16),
       child: Column(
@@ -232,9 +231,7 @@ class _WakeWordCard extends StatelessWidget {
             subtitle: Text(
               !profile.voiceEnabled
                   ? 'Turn on Voice input above first.'
-                  : voice.hasAccessKey
-                  ? 'Runs in a foreground service; detection stays on this device.'
-                  : 'Needs a Picovoice access key at build time. Push-to-talk still works.',
+                  : 'Runs in a foreground service; “Hey Jarvis” detection stays on this device.',
             ),
             value: voice.continuous,
             onChanged: canToggle
@@ -310,7 +307,9 @@ class _IdentitySheetState extends State<_IdentitySheet> {
   void initState() {
     super.initState();
     _nameController = TextEditingController(text: widget.profile.displayName);
-    _wakeWordProfile = widget.profile.wakeWordProfile;
+    _wakeWordProfile = normalizeWakeWordProfile(
+      widget.profile.wakeWordProfile,
+    );
   }
 
   @override
@@ -356,7 +355,7 @@ class _IdentitySheetState extends State<_IdentitySheet> {
             const SizedBox(height: 18),
             Text('Wake-word profile', style: theme.textTheme.titleSmall),
             const SizedBox(height: 4),
-            Text('Display name and spoken wake word are separate. Changing the name never changes the wake word.', style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+            Text('Display name and spoken wake word are separate. “Hey Jarvis” is the only bundled openWakeWord model for now; changing the name never changes the wake word.', style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
             const SizedBox(height: 12),
             Wrap(spacing: 8, runSpacing: 8, children: [
               for (final option in wakeWordProfiles)

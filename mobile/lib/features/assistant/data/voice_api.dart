@@ -111,9 +111,13 @@ class HttpVoiceApi implements VoiceApi {
   }) : _baseUri = Uri.parse(baseUrl),
        _httpClient = httpClient ?? http.Client();
 
-  final Uri _baseUri;
+  Uri _baseUri;
   final TokenProvider tokenProvider;
   final http.Client _httpClient;
+
+  void updateBaseUrl(String baseUrl) {
+    _baseUri = Uri.parse(baseUrl);
+  }
 
   /// Called when an authenticated request receives 401.
   void Function()? onUnauthorized;

@@ -2,6 +2,18 @@
 
 A full-stack MERN Task Manager with cookie-based authentication, independent scheduled tasks and To-Do Lists, a real-data dashboard, a general AI voice assistant powered by ElevenLabs speech with an OpenAI-compatible LLM, and a Flutter Android companion with synced tasks and assistant personalization.
 
+## 📲 Download the Android app (no emulator needed)
+
+**[Download Taskflow Mobile APK (arm64) →](https://github.com/SujaySathish-28/task-manager/releases/download/mobile-v1.0.0/Taskflow-Mobile.apk)**
+
+Open the link on your Android phone, download the APK, and allow installing from unknown apps when prompted. The APK is a debug build (so it can connect to your local HTTP API) configured for `http://10.55.3.75:5000/api` by default.
+
+1. Start the backend on your computer: `cd server && npm run dev`.
+2. Connect your phone and computer to the same Wi-Fi/hotspot.
+3. Open the app and sign in. If your computer's IP is different, tap the **Server** button on the sign-in screen and enter `http://<your-computer-ip>:5000/api`.
+
+A stable mobile-internet connection alone is not enough for a LAN server: the phone must be able to reach the computer running `server`, or you must enter a deployed HTTPS backend URL in the app's **Server** settings.
+
 ## Structure
 
 ```text
@@ -85,7 +97,7 @@ flutter pub get
 flutter run --dart-define=API_BASE_URL=http://10.0.2.2:5000/api
 ```
 
-For a physical device, replace `10.0.2.2` with the development machine's LAN address. Debug builds allow local HTTP; release builds require HTTPS. See [mobile/README.md](mobile/README.md) for device, NDK, and build details.
+For a physical device, replace `10.0.2.2` with the development machine's LAN address, or change the server URL from the **Server** button on the sign-in screen. Debug builds allow local HTTP; release builds require HTTPS. See [mobile/README.md](mobile/README.md) for device, NDK, and build details.
 
 The client proxies `/voice-service` to `http://127.0.0.1:8001` in development, so browser cookies and CSRF checks work without cross-origin configuration. On this laptop port 8000 is used by Docker Desktop, which is why the voice service defaults to 8001.
 

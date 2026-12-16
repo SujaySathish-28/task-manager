@@ -51,7 +51,7 @@ class NotificationService {
 
   static final FlutterLocalNotificationsPlugin backgroundPlugin = FlutterLocalNotificationsPlugin();
 
-  Future<void> initialize() async {
+  Future<void> initialize({String? apiBaseUrl}) async {
     if (_initialized) return;
     tz.initializeTimeZones();
     try {
@@ -73,8 +73,16 @@ class NotificationService {
     await androidImpl?.createNotificationChannel(_reminderChannel);
     await androidImpl?.createNotificationChannel(_alarmChannel);
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_prefsBaseUrlKey, AppConfig.apiBaseUrl);
+    await prefs.setString(
+      _prefsBaseUrlKey,
+      apiBaseUrl ?? AppConfig.apiBaseUrl,
+    );
     _initialized = true;
+  }
+
+  Future<void> updateApiBaseUrl(String apiBaseUrl) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefsBaseUrlKey, apiBaseUrl);
   }
 
   AndroidFlutterLocalNotificationsPlugin? get _android =>

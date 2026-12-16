@@ -19,10 +19,10 @@ class AppConfig {
 
   /// Base URL of the Python voice gateway (no `/voice` suffix).
   ///
-  ///   flutter run --dart-define=VOICE_API_URL=http://10.0.2.2:8000
+  ///   flutter run --dart-define=VOICE_API_URL=http://192.168.1.20:8001
   static const String voiceApiUrl = String.fromEnvironment(
     'VOICE_API_URL',
-    defaultValue: 'http://10.0.2.2:8000',
+    defaultValue: 'http://10.0.2.2:8001',
   );
 
   static const Duration requestTimeout = Duration(seconds: 20);

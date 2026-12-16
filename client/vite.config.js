@@ -13,8 +13,8 @@ const voiceProxy = {
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), tailwindcss()],
-  server: { proxy: voiceProxy },
-  preview: { proxy: voiceProxy },
+  server: { host: true, proxy: voiceProxy },
+  preview: { host: true, proxy: voiceProxy },
   test: {
     environment: 'jsdom',
     globals: true,

@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 
 import 'app.dart';
 import 'core/config/app_config.dart';
+import 'core/config/server_config.dart';
 import 'core/network/api_client.dart';
 import 'core/notifications/notification_service.dart';
 import 'core/storage/secure_token_store.dart';
@@ -23,13 +24,19 @@ import 'features/reminders/presentation/reminder_controller.dart';
 import 'features/tasks/data/task_repository.dart';
 import 'features/tasks/presentation/task_controller.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const TaskflowBootstrap());
+  final initialBaseUrl = await ServerConfig.loadSavedBaseUrl();
+  runApp(TaskflowBootstrap(initialApiBaseUrl: initialBaseUrl));
 }
 
 class TaskflowBootstrap extends StatefulWidget {
-  const TaskflowBootstrap({super.key});
+  const TaskflowBootstrap({
+    super.key,
+    this.initialApiBaseUrl = AppConfig.apiBaseUrl,
+  });
+
+  final String initialApiBaseUrl;
 
   @override
   State<TaskflowBootstrap> createState() => _TaskflowBootstrapState();
@@ -37,6 +44,7 @@ class TaskflowBootstrap extends StatefulWidget {
 
 class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
   late final TokenStore _tokenStore;
+  late final ServerConfig _serverConfig;
   late final ApiClient _apiClient;
   late final AuthController _authController;
   late final AssistantProfileController _assistantProfileController;
@@ -53,10 +61,12 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     super.initState();
     _tokenStore = SecureTokenStore();
     _notificationService = NotificationService();
+    _serverConfig = ServerConfig(initialBaseUrl: widget.initialApiBaseUrl);
     _apiClient = ApiClient(
-      baseUrl: AppConfig.apiBaseUrl,
+      baseUrl: _serverConfig.apiBaseUrl,
       tokenProvider: _tokenStore.read,
     );
+    _serverConfig.addListener(_handleServerConfigChanged);
     _authController = AuthController(
       HttpAuthRepository(_apiClient, _tokenStore),
     );
@@ -70,7 +80,7 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     _dashboardRepository = HttpDashboardRepository(_apiClient);
 
     _voiceApi = HttpVoiceApi(
-      baseUrl: AppConfig.voiceApiUrl,
+      baseUrl: _deriveVoiceApiUrl(_serverConfig.apiBaseUrl),
       tokenProvider: _tokenStore.read,
     );
     _voiceController = VoiceAssistantController(
@@ -88,7 +98,7 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     _authController.initialize();
     _voiceController.initialize();
     _voiceController.updateProfile(_assistantProfileController.profile);
-    _notificationService.initialize();
+    _notificationService.initialize(apiBaseUrl: _serverConfig.apiBaseUrl);
     _alarmController.load();
   }
 
@@ -105,6 +115,22 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     }
   }
 
+  void _handleServerConfigChanged() {
+    _apiClient.updateBaseUrl(_serverConfig.apiBaseUrl);
+    _voiceApi.updateBaseUrl(_deriveVoiceApiUrl(_serverConfig.apiBaseUrl));
+    unawaited(_notificationService.updateApiBaseUrl(_serverConfig.apiBaseUrl));
+  }
+
+  String _deriveVoiceApiUrl(String apiBaseUrl) {
+    final uri = Uri.tryParse(apiBaseUrl);
+    if (uri != null && uri.host.isNotEmpty && uri.port == 5000) {
+      return uri
+          .replace(port: 8001, path: '', query: null, fragment: null)
+          .toString();
+    }
+    return AppConfig.voiceApiUrl;
+  }
+
   void _handleAssistantProfileChanged() {
     _voiceController.updateProfile(_assistantProfileController.profile);
   }
@@ -113,12 +139,14 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
   void dispose() {
     _authController.removeListener(_handleAuthChanged);
     _assistantProfileController.removeListener(_handleAssistantProfileChanged);
+    _serverConfig.removeListener(_handleServerConfigChanged);
     _voiceController.dispose();
     _assistantProfileController.dispose();
     _taskController.dispose();
     _reminderController.dispose();
     _alarmController.dispose();
     _authController.dispose();
+    _serverConfig.dispose();
     _apiClient.close();
     super.dispose();
   }
@@ -128,6 +156,7 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     return MultiProvider(
       providers: [
         Provider<NotificationService>.value(value: _notificationService),
+        ChangeNotifierProvider<ServerConfig>.value(value: _serverConfig),
         ChangeNotifierProvider<AuthController>.value(value: _authController),
         ChangeNotifierProvider<AssistantProfileController>.value(
           value: _assistantProfileController,

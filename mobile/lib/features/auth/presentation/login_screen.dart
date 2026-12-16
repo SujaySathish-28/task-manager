@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../../../core/widgets/app_backdrop.dart';
 import '../../../core/widgets/brand_mark.dart';
 import '../../../core/widgets/error_banner.dart';
+import '../../../core/widgets/server_settings_button.dart';
 import 'auth_controller.dart';
 
 class LoginScreen extends StatefulWidget {
@@ -80,7 +81,14 @@ class _LoginScreenState extends State<LoginScreen> {
                           ),
                           textAlign: TextAlign.center,
                         ),
-                        const SizedBox(height: 28),
+                        const SizedBox(height: 10),
+                        Center(
+                          child: ServerSettingsButton(
+                            enabled: !submitting,
+                            onSaved: _clearError,
+                          ),
+                        ),
+                        const SizedBox(height: 16),
                         if (auth.error != null) ...[
                           ErrorBanner(message: auth.error!),
                           const SizedBox(height: 16),

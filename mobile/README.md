@@ -124,6 +124,8 @@ flutter run --dart-define=API_BASE_URL=http://10.0.2.2:5000/api
 flutter run --dart-define=API_BASE_URL=http://192.168.1.20:5000/api
 ```
 
+You can also change the API URL inside the app from the **Server** button on the sign-in screen. That override is saved on the device. A physical phone must be able to reach the computer running `server` (same Wi-Fi/hotspot or a deployed HTTPS backend); mobile internet alone cannot reach a server bound to your laptop.
+
 Ensure the phone and computer are on the same network and the firewall allows port 5000. Debug builds allow cleartext HTTP through `android/app/src/debug/AndroidManifest.xml`. Release builds must use an HTTPS endpoint; cleartext is not enabled in the main manifest.
 
 If the pinned NDK is missing, install it with the current Android CLI:
@@ -171,7 +173,7 @@ npm run test:integration --prefix server
 ## Troubleshooting
 
 - **Network error on the emulator:** verify the API is running on port 5000 and the base URL is `http://10.0.2.2:5000/api`.
-- **Network error on a physical phone:** use the computer's LAN IP, check the Windows firewall, and confirm both devices share the network.
+- **Network error on a physical phone:** tap the **Server** button on the sign-in screen and enter the computer's LAN address (for example `http://192.168.1.20:5000/api`), or rebuild with `--dart-define=API_BASE_URL=http://192.168.1.20:5000/api`. Keep the API running, connect both devices to the same Wi-Fi/hotspot, check the Windows firewall, and do not use `10.0.2.2` or `127.0.0.1` on a real phone.
 - **Session expired on every launch:** the API session may have expired (`SESSION_DAYS`) or the token was cleared; sign in again.
 - **Build fails asking for NDK 28.2.13676358:** install it with the command above.
 - **Build fails asking for Android SDK 37:** install platform 37 and keep `compileSdk = 37` in `android/app/build.gradle.kts`.

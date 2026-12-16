@@ -19,8 +19,10 @@ const app = express()
 
 app.set('trust proxy', trustProxy)
 
+const devOriginPattern = /^https?:\/\/(localhost|127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}):5173$/
 const allowedOrigins = nodeEnv === 'development' ? [clientUrl, 'http://localhost:5173', 'http://127.0.0.1:5173'] : [clientUrl]
-app.use(cors({ origin: (origin, callback) => callback(null, !origin || allowedOrigins.includes(origin) ? origin : false), credentials: true, methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'], allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'Authorization'] }))
+const isAllowedOrigin = (origin) => nodeEnv === 'development' ? allowedOrigins.includes(origin) || devOriginPattern.test(origin) : allowedOrigins.includes(origin)
+app.use(cors({ origin: (origin, callback) => callback(null, !origin || isAllowedOrigin(origin) ? origin : false), credentials: true, methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'], allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'Authorization'] }))
 app.use(helmet())
 app.use(express.json({ limit: '32kb' }))
 app.use((req, res, next) => { if (req.body === undefined) req.body = {}; next() })

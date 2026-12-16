@@ -21,9 +21,17 @@ class ApiClient {
   }) : _baseUri = Uri.parse(baseUrl),
        _httpClient = httpClient ?? http.Client();
 
-  final Uri _baseUri;
+  Uri _baseUri;
   final TokenProvider tokenProvider;
   final http.Client _httpClient;
+
+  String get baseUrl => _baseUri.toString();
+
+  /// Switches the API host at runtime (for example after editing the server
+  /// address on the sign-in screen).
+  void updateBaseUrl(String baseUrl) {
+    _baseUri = Uri.parse(baseUrl);
+  }
 
   /// Called only when a request that carried a session token receives 401.
   void Function()? onUnauthorized;

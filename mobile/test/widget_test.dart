@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
+import 'package:taskflow_mobile/core/config/server_config.dart';
 import 'package:taskflow_mobile/core/models/task_item.dart';
 import 'package:taskflow_mobile/core/theme/app_theme.dart';
 import 'package:taskflow_mobile/features/auth/presentation/auth_controller.dart';
@@ -12,9 +13,15 @@ import 'support/fakes.dart';
 void main() {
   testWidgets('login screen validates required fields', (tester) async {
     final controller = AuthController(FakeAuthRepository());
+    final serverConfig = ServerConfig(
+      initialBaseUrl: 'http://127.0.0.1:5000/api',
+    );
     await tester.pumpWidget(
-      ChangeNotifierProvider<AuthController>.value(
-        value: controller,
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<AuthController>.value(value: controller),
+          ChangeNotifierProvider<ServerConfig>.value(value: serverConfig),
+        ],
         child: MaterialApp(
           theme: AppTheme.light(),
           home: LoginScreen(onCreateAccount: () {}),
@@ -34,6 +41,7 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     controller.dispose();
+    serverConfig.dispose();
   });
 
   testWidgets('task tile renders metadata and reports completion', (

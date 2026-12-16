@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../../../core/widgets/app_backdrop.dart';
 import '../../../core/widgets/brand_mark.dart';
 import '../../../core/widgets/error_banner.dart';
+import '../../../core/widgets/server_settings_button.dart';
 import 'auth_controller.dart';
 
 class SignupScreen extends StatefulWidget {
@@ -101,7 +102,14 @@ class _SignupScreenState extends State<SignupScreen> {
                             color: scheme.onSurfaceVariant,
                           ),
                         ),
-                        const SizedBox(height: 24),
+                        const SizedBox(height: 10),
+                        Center(
+                          child: ServerSettingsButton(
+                            enabled: !submitting,
+                            onSaved: _clearError,
+                          ),
+                        ),
+                        const SizedBox(height: 14),
                         if (auth.error != null) ...[
                           ErrorBanner(message: auth.error!),
                           const SizedBox(height: 16),

@@ -14,6 +14,7 @@ import 'core/offline/offline_store.dart';
 import 'core/storage/secure_token_store.dart';
 import 'features/alarms/data/alarm_repository.dart';
 import 'features/alarms/presentation/alarm_controller.dart';
+import 'features/assistant/data/local_model_manager.dart';
 import 'features/assistant/data/voice_api.dart';
 import 'features/assistant/data/voice_platform.dart';
 import 'features/assistant/presentation/voice_assistant_controller.dart';
@@ -60,28 +61,35 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
   late final VoiceAssistantController _voiceController;
   late final OfflineStore _offlineStore;
   late final OfflineSyncService _offlineSync;
+  late final LocalModelManager _localModelManager;
 
   @override
   void initState() {
     super.initState();
     _tokenStore = SecureTokenStore();
     _notificationService = NotificationService();
+    _offlineStore = OfflineStore();
+    _offlineSync = OfflineSyncService();
+    _localModelManager = LocalModelManager();
     _serverConfig = ServerConfig(initialBaseUrl: widget.initialApiBaseUrl);
+    _apiClient = ApiClient(
+      baseUrl: _serverConfig.apiBaseUrl,
+      tokenProvider: _tokenStore.read,
+    );
     _serverConfig.addListener(_handleServerConfigChanged);
     _authController = AuthController(
       HttpAuthRepository(_apiClient, _tokenStore),
+      offlineStore: _offlineStore,
     );
     _assistantProfileController = AssistantProfileController(
       HttpAssistantRepository(_apiClient),
       _authController,
+      offlineStore: _offlineStore,
     );
     _taskController = TaskController(HttpTaskRepository(_apiClient));
     _reminderController = ReminderController(HttpReminderRepository(_apiClient), _notificationService);
     _alarmController = AlarmController(LocalAlarmRepository(_notificationService));
     _dashboardRepository = HttpDashboardRepository(_apiClient);
-
-    _offlineStore = OfflineStore();
-    _offlineSync = OfflineSyncService();
 
     _voiceApi = HttpVoiceApi(
       baseUrl: _deriveVoiceApiUrl(_serverConfig.apiBaseUrl),
@@ -91,6 +99,7 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
       platform: MethodChannelVoicePlatform(),
       api: _voiceApi,
       permissions: PermissionHandlerVoicePermissions(),
+      modelManager: _localModelManager,
     )..refreshModelStatus()..attachOfflineSync(_offlineSync);
 
     _voiceApi.onUnauthorized = () {
@@ -146,6 +155,7 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     _assistantProfileController.removeListener(_handleAssistantProfileChanged);
     _serverConfig.removeListener(_handleServerConfigChanged);
     _voiceController.dispose();
+    _localModelManager.dispose();
     _assistantProfileController.dispose();
     _taskController.dispose();
     _reminderController.dispose();
@@ -168,6 +178,9 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
         ),
         ChangeNotifierProvider<VoiceAssistantController>.value(
           value: _voiceController,
+        ),
+        ChangeNotifierProvider<LocalModelManager>.value(
+          value: _localModelManager,
         ),
         ChangeNotifierProvider<TaskController>.value(value: _taskController),
         ChangeNotifierProvider<ReminderController>.value(value: _reminderController),

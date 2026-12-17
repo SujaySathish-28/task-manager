@@ -43,6 +43,11 @@ class _LoginScreenState extends State<LoginScreen> {
     );
   }
 
+  Future<void> _continueOffline() async {
+    FocusScope.of(context).unfocus();
+    await context.read<AuthController>().enterOfflineMode();
+  }
+
   @override
   Widget build(BuildContext context) {
     final auth = context.watch<AuthController>();
@@ -160,6 +165,21 @@ class _LoginScreenState extends State<LoginScreen> {
                                   ),
                                 )
                               : const Text('Sign in'),
+                        ),
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          onPressed: submitting ? null : _continueOffline,
+                          icon: const Icon(Icons.cloud_off_rounded),
+                          label: const Text('Continue offline'),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Use Taskflow without an account. The voice assistant '
+                          'and its downloaded models run entirely on this device.',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          textAlign: TextAlign.center,
                         ),
                         const SizedBox(height: 24),
                         Wrap(

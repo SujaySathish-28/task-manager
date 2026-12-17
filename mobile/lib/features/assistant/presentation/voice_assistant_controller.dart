@@ -1,6 +1,5 @@
 import 'dart:async';
-
-import 'dart:typed_data';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -10,14 +9,15 @@ import '../../../core/errors/api_exception.dart';
 import '../../../core/models/assistant_profile.dart';
 import '../../../core/utils/timezone_service.dart';
 import '../../../core/utils/wake_word_profiles.dart';
+import '../data/local_inference_exception.dart';
+import '../data/local_llm.dart';
+import '../data/local_model_manifest.dart';
+import '../data/local_model_manager.dart';
+import '../data/local_speech_recognizer.dart';
+import '../data/local_tts.dart';
 import '../data/voice_api.dart';
 import '../data/voice_platform.dart';
 import '../../../core/offline/offline_sync_service.dart';
-import '../../../core/offline/offline_store.dart';
-import '../data/local_model_manifest.dart';
-import '../data/local_model_manager.dart';
-import 'package:llamadart/llamadart.dart';
-import 'package:sherpa_onnx/sherpa_onnx.dart';
 
 enum VoiceAssistantPhase {
   off,
@@ -95,15 +95,19 @@ class VoiceAssistantController extends ChangeNotifier {
        _api = api,
        _permissions = permissions,
        _modelManager = modelManager,
-       _pipelineState = initialPipelineState,
+       _pipelineState = initialPipelineState ?? LocalPipelineState.idle,
        _timezoneService = timezoneService ?? DeviceTimezoneService() {
     _subscription = _platform.events.listen(
       _handleEvent,
       onError: _handleStreamError,
     );
-    // Initialize model manager if provided
-    if (_modelManager != null) {
-      _modelManager.initialize();
+    final manager = _modelManager;
+    if (manager != null) {
+      manager.addListener(_handleModelManagerChanged);
+      for (final spec in manager.specs) {
+        _lastModelStates[spec.id] = manager.stateFor(spec.id);
+      }
+      unawaited(manager.initialize());
     }
   }
 
@@ -111,16 +115,29 @@ class VoiceAssistantController extends ChangeNotifier {
   final VoiceApi _api;
   final VoicePermissions _permissions;
   final LocalModelManager? _modelManager;
-  final LocalPipelineState? _pipelineState;
   final TimezoneService _timezoneService;
   final Duration captureTimeout;
   VoiceAssistantPhase _phase = VoiceAssistantPhase.off;
+  LocalPipelineState _pipelineState;
 
-  StreamSubscription<LocalModelState>? _modelStatusSubscription;
+  final StreamController<LocalPipelineState> _pipelineStateController =
+      StreamController<LocalPipelineState>.broadcast();
+  final StreamController<LocalModelState> _modelStatusController =
+      StreamController<LocalModelState>.broadcast();
+  final Map<LocalModelId, LocalModelState> _lastModelStates = {};
+  LocalLlmService? _localLlm;
 
-  Stream<LocalPipelineState>? get pipelineStateChanges => null;
+  Stream<LocalPipelineState> get pipelineStateChanges =>
+      _pipelineStateController.stream;
 
-  Stream<LocalModelState>? get modelStatusChanges => null;
+  Stream<LocalModelState> get modelStatusChanges =>
+      _modelStatusController.stream;
+
+  LocalPipelineState get pipelineState => _pipelineState;
+
+  LocalModelManager? get modelManager => _modelManager;
+
+  LocalModelState? modelState(LocalModelId id) => _modelManager?.stateFor(id);
 
   StreamSubscription<VoicePlatformEvent>? _subscription;
   AssistantProfile? _profile;
@@ -144,7 +161,81 @@ class VoiceAssistantController extends ChangeNotifier {
   bool _toggleInFlight = false;
   bool _disposed = false;
   int _generation = 0;
-  Future<bool>? _pendingSpeech;
+
+  Future<bool> downloadModel(LocalModelId id) async {
+    final manager = _modelManager;
+    if (manager == null) return false;
+    final ok = await manager.downloadModel(id);
+    if (!ok) {
+      final state = manager.stateFor(id);
+      _notice = state.message ?? 'Could not download the model.';
+      _notify();
+    }
+    return ok;
+  }
+
+  Future<void> downloadAllModels() async {
+    final manager = _modelManager;
+    if (manager == null) return;
+    try {
+      await manager.ensureAllReady();
+    } on LocalModelException catch (error) {
+      _notice = error.message;
+      _notify();
+    } catch (_) {
+      _notice = 'Could not download the on-device models.';
+      _notify();
+    }
+  }
+
+  void _handleModelManagerChanged() {
+    if (_disposed) return;
+    final manager = _modelManager;
+    if (manager != null) {
+      for (final spec in manager.specs) {
+        final state = manager.stateFor(spec.id);
+        final previous = _lastModelStates[spec.id];
+        if (previous == null || !_sameModelState(previous, state)) {
+          _lastModelStates[spec.id] = state;
+          if (!_modelStatusController.isClosed) {
+            _modelStatusController.add(state);
+          }
+        }
+      }
+    }
+    _notify();
+  }
+
+  bool _sameModelState(LocalModelState a, LocalModelState b) {
+    return a.id == b.id &&
+        a.status == b.status &&
+        a.progress == b.progress &&
+        a.receivedBytes == b.receivedBytes &&
+        a.totalBytes == b.totalBytes &&
+        a.message == b.message &&
+        a.errorCode == b.errorCode;
+  }
+
+  void _setPipelineState(LocalPipelineState next) {
+    if (_pipelineState == next) return;
+    _pipelineState = next;
+    if (!_pipelineStateController.isClosed) {
+      _pipelineStateController.add(next);
+    }
+    _notify();
+  }
+
+  Future<void> _setNativeStage(LocalPipelineState next) async {
+    final platform = _platform;
+    if (platform is! LocalVoicePlatformControls) return;
+    try {
+      await (platform as LocalVoicePlatformControls).setStage(
+        localPipelineStateName(next),
+      );
+    } catch (_) {
+      // Native state events remain authoritative.
+    }
+  }
 
   VoiceAssistantPhase get phase => _phase;
 
@@ -162,20 +253,6 @@ class VoiceAssistantController extends ChangeNotifier {
   bool get initialized => _initialized;
   bool get platformSupported => _platformSupported;
 
-  Future<void> _checkLocalModelReadiness() async {
-    if (_modelManager != null) {
-      for (final spec in _modelManager!.specs) {
-        if (!spec.bundled && !_modelManager!.isReady(spec.id)) {
-          _notice ??= 'Model ${spec.title} not installed. Install from Settings.';
-          notifyListeners();
-        }
-      }
-    }
-  }
-
-  void _onModelStateChanged(LocalModelState state) {
-    // Model state changes handled by model manager; no-op in this build
-  }
   bool get microphoneGranted => _microphoneGranted;
   bool get speechRecognitionAvailable => _speechRecognitionAvailable;
   bool get continuous => _continuous;
@@ -234,18 +311,8 @@ class VoiceAssistantController extends ChangeNotifier {
       await refreshModelStatus();
     }
     _notify();
-    // Initialize model manager if available
     if (_modelManager != null) {
       await _modelManager.initialize();
-      // Check model readiness and update state accordingly
-      for (final spec in _modelManager.specs) {
-        if (spec.bundled) continue;
-        final ready = await _modelManager.isReady(spec.id);
-        if (!ready) {
-          _notice ??= 'Model ${spec.title} not installed. Install from Settings.';
-          _notify();
-        }
-      }
     }
   }
 
@@ -289,9 +356,8 @@ class VoiceAssistantController extends ChangeNotifier {
       _modelStatus = await _platform.getModelStatus(
         profileId: normalizeWakeWordProfile(profile.wakeWordProfile),
       );
-      // Also check local model manager if available
       if (_modelManager != null) {
-        await _checkLocalModelReadiness();
+        await _modelManager.initialize();
       }
     } on VoicePlatformException catch (error) {
       _modelStatus = WakeWordModelState(
@@ -769,7 +835,11 @@ class VoiceAssistantController extends ChangeNotifier {
       case VoiceSnapshotEvent(:final snapshot):
         _applySnapshot(snapshot);
         _notify();
-      case VoiceStateEvent(:final state, :final continuous):
+      case VoiceStateEvent(
+        :final state,
+        :final continuous,
+        :final pipelineState,
+      ):
         _phase = _phaseFromRuntime(state);
         _continuous = continuous && state != VoiceRuntimeState.off;
         if (state == VoiceRuntimeState.off) {
@@ -779,6 +849,9 @@ class VoiceAssistantController extends ChangeNotifier {
         if (state == VoiceRuntimeState.listening) {
           _notice = null;
         }
+        _setPipelineState(
+          pipelineState ?? pipelineStateFromRuntime(state),
+        );
         _notify();
       case WakeWordDetectedEvent():
         _lastWakeAt = DateTime.now();
@@ -788,21 +861,31 @@ class VoiceAssistantController extends ChangeNotifier {
         _pending = null;
         _deviceConfirmation = null;
         _contactChoices = null;
+        _setPipelineState(LocalPipelineState.wakeWordDetected);
+        final profile = _profile;
+        if (_modelManager != null &&
+            profile != null &&
+            profile.voiceEnabled &&
+            profile.voiceRepliesEnabled) {
+          unawaited(_speakWakeGreeting(_generation));
+        }
         _notify();
       case VoicePartialEvent(:final text):
         _partial = text;
         _notify();
       case VoiceTranscriptEvent(:final text):
         _handleTranscript(text);
-      case VoiceAudioCapturedEvent():
-        // Local pipeline wiring replaces this handler when a local STT
-        // adapter is injected. Without one there is no offline recognizer, so
-        // drop the temp recording without claiming success.
-        _notice = 'On-device speech recognition is not configured.';
-        _notify();
+      case final VoiceAudioCapturedEvent captured:
+        if (_modelManager == null) {
+          _notice = 'On-device speech recognition is not configured.';
+          _notify();
+        } else {
+          unawaited(_handleLocalAudioCaptured(captured));
+        }
       case VoiceSpeechErrorEvent(:final message):
         _sending = false;
         _error = message;
+        _setPipelineState(LocalPipelineState.error);
         _notify();
       case VoiceModelEvent(:final status, :final message):
         _modelStatus = WakeWordModelState.fromMap({
@@ -820,8 +903,134 @@ class VoiceAssistantController extends ChangeNotifier {
       case VoicePlaybackEvent(:final status):
         if (status == 'error') {
           _notice = 'The spoken reply could not be played.';
+          _notify();
         }
+    }
+  }
+
+  Future<void> _speakWakeGreeting(int generation) async {
+    final manager = _modelManager;
+    if (_disposed || manager == null || _profile == null) return;
+    final profile = _profile!;
+    if (!profile.voiceEnabled || !profile.voiceRepliesEnabled) return;
+    // Only greet from already-installed weights. Downloading the voice on the
+    // wake word would delay the mic; the native 4s fallback opens it instead.
+    if (!manager.isReady(LocalModelId.piper)) return;
+    try {
+      await _speak('How can I help?', locale, generation);
+    } catch (_) {
+      // The native service falls back to opening the microphone on its own.
+    }
+  }
+
+  Future<void> _handleLocalAudioCaptured(
+    VoiceAudioCapturedEvent event,
+  ) async {
+    final manager = _modelManager;
+    final path = event.path;
+    if (manager == null) return;
+    if (_sending) {
+      unawaited(_deleteTemporaryAudio(path));
+      return;
+    }
+    final generation = ++_generation;
+    _sending = true;
+    _error = null;
+    _notice = null;
+    _partial = '';
+    _phase = VoiceAssistantPhase.thinking;
+    _setPipelineState(LocalPipelineState.transcribing);
+    unawaited(_setNativeStage(LocalPipelineState.transcribing));
+    _notify();
+
+    try {
+      if (path.isEmpty) {
+        throw const LocalInferenceException(
+          'stt_missing_audio',
+          'The recording was not saved. Please try again.',
+        );
+      }
+      try {
+        await manager.ensureReady(LocalModelId.whisper);
+      } on LocalModelException catch (error) {
+        throw LocalInferenceException(error.code, error.message);
+      } catch (_) {
+        throw const LocalInferenceException(
+          'stt_model_unavailable',
+          'The on-device speech model could not be prepared. '
+              'Download it from the Assistant screen and try again.',
+        );
+      }
+      if (_isStale(generation)) return;
+
+      final transcript = await LocalSpeechRecognizer.transcribeWavFile(
+        wavPath: path,
+        encoderPath: manager.filePath(
+          LocalModelId.whisper,
+          whisperEncoderRelative,
+        ),
+        decoderPath: manager.filePath(
+          LocalModelId.whisper,
+          whisperDecoderRelative,
+        ),
+        tokensPath: manager.filePath(
+          LocalModelId.whisper,
+          whisperTokensRelative,
+        ),
+        language: locale.startsWith('en') ? 'en' : locale,
+      );
+      if (_isStale(generation)) return;
+
+      final trimmed = transcript.trim();
+      if (trimmed.isEmpty) {
+        _sending = false;
+        _notice = "I didn't catch that. Please try again.";
         _notify();
+        await _finishTurn();
+        return;
+      }
+      if (_profile == null) {
+        _sending = false;
+        await _finishTurn();
+        return;
+      }
+
+      final history = _historyForRequest();
+      _pending = null;
+      _deviceConfirmation = null;
+      _contactChoices = null;
+      _turns.add(VoiceTurn(role: VoiceTurnRole.user, text: trimmed));
+      _phase = VoiceAssistantPhase.thinking;
+      _setPipelineState(LocalPipelineState.thinking);
+      unawaited(_setNativeStage(LocalPipelineState.thinking));
+      _notify();
+      await _sendChat(trimmed, history, generation);
+    } on LocalInferenceException catch (error) {
+      if (_isStale(generation)) return;
+      _sending = false;
+      _error = error.message;
+      _setPipelineState(LocalPipelineState.error);
+      _notify();
+      await _finishTurn();
+    } catch (_) {
+      if (_isStale(generation)) return;
+      _sending = false;
+      _error = 'On-device speech recognition failed. Please try again.';
+      _setPipelineState(LocalPipelineState.error);
+      _notify();
+      await _finishTurn();
+    } finally {
+      unawaited(_deleteTemporaryAudio(path));
+    }
+  }
+
+  Future<void> _deleteTemporaryAudio(String path) async {
+    if (path.isEmpty) return;
+    try {
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    } catch (_) {
+      // Temporary recordings are cleaned up best effort.
     }
   }
 
@@ -843,6 +1052,7 @@ class VoiceAssistantController extends ChangeNotifier {
       _sending = false;
       _partial = '';
     }
+    _setPipelineState(snapshot.effectivePipelineState);
   }
 
   VoiceAssistantPhase _phaseFromRuntime(VoiceRuntimeState state) {
@@ -870,6 +1080,7 @@ class VoiceAssistantController extends ChangeNotifier {
     _sending = true;
     _phase = VoiceAssistantPhase.thinking;
     final generation = ++_generation;
+    _setPipelineState(LocalPipelineState.thinking);
     _notify();
     unawaited(_sendChat(transcript, history, generation));
   }
@@ -879,14 +1090,13 @@ class VoiceAssistantController extends ChangeNotifier {
     List<Map<String, String>> history,
     int generation,
   ) async {
-    try {
-      // Try local LLM first if available, otherwise fall back to cloud
-      if (_modelManager != null && _modelManager.isReady(LocalModelId.llm)) {
-        final result = await _runLocalLlm(transcript, history, generation);
-        if (result != null) return;
-      }
+    if (_modelManager != null) {
+      await _runLocalLlm(transcript, history, generation);
+      return;
+    }
 
-      // Fall back to cloud
+    // Legacy/cloud path used when no on-device model manager is configured.
+    try {
       final result = await _api.chat(
         transcript: transcript,
         history: history,
@@ -905,7 +1115,7 @@ class VoiceAssistantController extends ChangeNotifier {
         return;
       }
       _turns.add(VoiceTurn(role: VoiceTurnRole.assistant, text: result.reply));
-      _pending = result.pendingConfirmation as PendingVoiceConfirmation?;
+      _pending = result.pendingConfirmation;
       _sending = false;
       _notice = null;
       _notify();
@@ -937,318 +1147,142 @@ class VoiceAssistantController extends ChangeNotifier {
     }
   }
 
-  /// Runs the LLM locally and returns a chat result, or null if it fails/unsupported.
-  Future<bool> _runLocalLlm(
+  /// Runs the fully on-device assistant pipeline. Never falls back to cloud.
+  Future<void> _runLocalLlm(
     String transcript,
     List<Map<String, String>> history,
     int generation,
   ) async {
-    if (_modelManager == null) return false;
-    if (!_modelManager.isReady(LocalModelId.llm)) return false;
+    final manager = _modelManager;
+    if (manager == null) return;
+    _phase = VoiceAssistantPhase.thinking;
+    _setPipelineState(LocalPipelineState.thinking);
+    unawaited(_setNativeStage(LocalPipelineState.thinking));
+    _notify();
 
     try {
-      // Build the prompt with history and system instructions
-      final systemPrompt = 'You are Taskflow, an on-device AI assistant. '
-          'Respond with structured JSON matching the voice command schema. '
-          'Only emit allowlisted actions: create_task, list_tasks, get_task, '
-          'update_task, complete_task, delete_task, create_todo_list, '
-          'list_todo_lists, rename_todo_list, delete_todo_list, '
-          'add_todo_item, update_todo_item, complete_todo_item, '
-          'delete_todo_item, list_todo_items. '
-          'Resolve relative dates using the device local time ($_timezone). '
-          'Ask clarification for missing details. '
-          'For sensitive/destructive actions, a confirmation flow is required. '
-          'Keep replies concise.';
+      try {
+        await manager.ensureReady(LocalModelId.llm);
+      } on LocalModelException catch (error) {
+        throw LocalInferenceException(error.code, error.message);
+      } catch (_) {
+        throw const LocalInferenceException(
+          'llm_model_unavailable',
+          'The on-device language model could not be prepared. '
+              'Download it from the Assistant screen and try again.',
+        );
+      }
+      if (_isStale(generation)) return;
 
-      final messages = <LlamaChatMessage>[]
-        ..add(LlamaChatMessage(role: 'system', content: systemPrompt))
-        ..addAll(
-          history.map(
-            (h) => LlamaChatMessage(
-              role: h['role'] == 'user' ? 'user' : 'assistant',
-              content: h['content'] ?? '',
-            ),
-          ),
-        )
-        ..add(LlamaChatMessage(role: 'user', content: transcript));
-
-      // Build the structured output schema based on allowlisted actions
-      final output = LlamaStructuredOutput.jsonSchema(
-        schema: {
-          'type': 'object',
-          'properties': {
-            'action': {'type': 'string'},
-            'target': {'type': 'string'},
-            'title': {'type': 'string'},
-            'newTitle': {'type': 'string'},
-            'description': {'type': 'string'},
-            'dueDateTime': {'type': 'string'},
-            'priority': {'type': 'string'},
-            'status': {'type': 'string'},
-            'targetItemId': {'type': 'string'},
-            'listName': {'type': 'string'},
-            'dateFrom': {'type': 'string'},
-            'dateTo': {'type': 'string'},
-            'needsClarification': {'type': 'boolean'},
-            'clarificationQuestion': {'type': 'string'},
-          },
-          'required': ['action', 'target'],
-          'additionalProperties': false,
-        },
-        decoder: (Map<String, dynamic> json) {
-          // Map the LLM output to our VoiceChatResult
-          final action = json['action']?.toString() ?? '';
-          final target = json['target']?.toString() ?? '';
-
-          // Build reply text based on action
-          String reply;
-          PendingDeviceAction? deviceAction;
-          PendingVoiceConfirmation? pendingConf;
-
-          switch (action) {
-            case 'create_task':
-              final title = json['title']?.toString() ?? '';
-              final description = json['description']?.toString();
-              final dueDateTime = json['dueDateTime']?.toString();
-              final priority = json['priority']?.toString() ?? 'Medium';
-              final status = json['status']?.toString() ?? 'Pending';
-              if (title.isEmpty) {
-                reply = 'I need a task title.';
-                return false;
-              }
-              reply = 'Task created: $title';
-              pendingConf = PendingVoiceConfirmation(
-                id: 'local-create-task',
-                tool: 'create_task',
-                description: 'Create task: $title',
-              );
-              break;
-            case 'list_tasks':
-              final status = json['status']?.toString();
-              reply = status != null
-                  ? 'Your ${status.toLowerCase()} tasks.'
-                  : 'Your tasks.';
-              break;
-            case 'create_todo_list':
-              final listName = json['listName']?.toString() ?? '';
-              if (listName.isEmpty) {
-                reply = 'I need a To-Do list name.';
-                return false;
-              }
-              reply = 'To-Do list created: $listName';
-              pendingConf = PendingVoiceConfirmation(
-                id: 'local-create-todo-list',
-                tool: 'create_todo_list',
-                description: 'Create To-Do list: $listName',
-              );
-              break;
-            case 'add_todo_item':
-              final title = json['title']?.toString() ?? '';
-              final listName = json['listName']?.toString() ?? '';
-              if (title.isEmpty || listName.isEmpty) {
-                reply = 'I need an item title and list name.';
-                return false;
-              }
-              reply = 'To-Do item added.';
-              pendingConf = PendingVoiceConfirmation(
-                id: 'local-add-todo-item',
-                tool: 'add_todo_item',
-                description: 'Add item to list: $listName',
-              );
-              break;
-            case 'complete_todo_item':
-              final title = json['title']?.toString() ?? '';
-              final listName = json['listName']?.toString() ?? '';
-              if (title.isEmpty || listName.isEmpty) {
-                reply = 'I need an item title and list name.';
-                return false;
-              }
-              reply = 'To-Do item completed.';
-              pendingConf = PendingVoiceConfirmation(
-                id: 'local-complete-todo-item',
-                tool: 'complete_todo_item',
-                description: 'Complete To-Do item: $title',
-              );
-              break;
-            case 'delete_todo_item':
-              final title = json['title']?.toString() ?? '';
-              final listName = json['listName']?.toString() ?? '';
-              if (title.isEmpty || listName.isEmpty) {
-                reply = 'I need an item title and list name.';
-                return false;
-              }
-              reply = 'To-Do item deleted.';
-              pendingConf = PendingVoiceConfirmation(
-                id: 'local-delete-todo-item',
-                tool: 'delete_todo_item',
-                description: 'Delete To-Do item: $title',
-              );
-              break;
-            case 'list_todo_items':
-              final listName = json['listName']?.toString() ?? '';
-              reply = listName.isNotEmpty
-                  ? 'Items in $listName list.'
-                  : 'Your tasks.';
-              break;
-            case 'open_application':
-              final appName = json['app_name']?.toString() ?? '';
-              if (appName.isEmpty) {
-                reply = 'I need an app name to open.';
-                return false;
-              }
-              reply = 'Opening $appName.';
-              deviceAction = PendingDeviceAction(
-                id: 'local-open-app',
-                action: 'open_application',
-                arguments: {'app_name': appName},
-                description: 'Open $appName',
-                requiresConfirmation: true,
-              );
-              // Skip TTS, go straight to device action
-              _handleDeviceAction(
-                deviceAction!,
-                locale,
-                generation,
-              ).then((_) {
-                // Speak after device action (async, handled outside callback)
-                _pendingSpeech = _speak(reply, locale, generation);
-              });
-              return true; // Handled inline
-            case 'initiate_call':
-              final contactName = json['contact_name']?.toString() ?? '';
-              if (contactName.isEmpty) {
-                reply = 'Please tell me which contact to look up.';
-                return false;
-              }
-              reply = 'Finding $contactName.';
-              deviceAction = PendingDeviceAction(
-                id: 'local-call-contact',
-                action: 'initiate_call',
-                arguments: {'contact_name': contactName},
-                description: 'Call $contactName',
-                requiresConfirmation: true,
-              );
-              _handleDeviceAction(
-                deviceAction!,
-                locale,
-                generation,
-              ).then((_) {
-                // Speak after device action (async, handled outside callback)
-                _pendingSpeech = _speak(reply, locale, generation);
-              });
-              return true; // Handled inline
-            case 'uninstall_application':
-              final appName = json['app_name']?.toString() ?? '';
-              if (appName.isEmpty) {
-                reply = 'I need an app name to uninstall.';
-                return false;
-              }
-              reply = 'Preparing uninstall of $appName.';
-              deviceAction = PendingDeviceAction(
-                id: 'local-uninstall-app',
-                action: 'uninstall_application',
-                arguments: {'app_name': appName},
-                description: 'Uninstall $appName',
-                requiresConfirmation: true,
-              );
-              _handleDeviceAction(
-                deviceAction!,
-                locale,
-                generation,
-              ).then((_) {
-                // Speak after device action (async, handled outside callback)
-                _pendingSpeech = _speak(reply, locale, generation);
-              });
-              return true; // Handled inline
-            default:
-              // Unknown action: ask for clarification
-              reply = 'I am not sure how to handle that request. Could you clarify?';
-              break;
-          }
-
-          _turns.add(VoiceTurn(role: VoiceTurnRole.assistant, text: reply));
-          _pending = pendingConf;
-          _sending = false;
-          _notice = null;
-          _notify();
-
-          // Speak the reply asynchronously after the engine response
-          // is fully collected and parsed. The decoder handles device actions
-          // inline; for regular responses, speaking is continued below.
-          _pendingSpeech = _speak(reply, locale, generation);
-          return true;
-        },
+      final service = _localLlm ??= LocalLlmService();
+      final response = await service.generate(
+        modelPath: manager.filePath(LocalModelId.llm, llmModelFileName),
+        systemPrompt: _localSystemPrompt(DateTime.now()),
+        history: history,
+        userText: transcript,
       );
+      if (_isStale(generation)) return;
 
-      // Create the engine and load the model
-      final engine = await LlamaEngine.load(
-        LlamaModel(
-          ModelSource.path(
-            '/data/local_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf',
-          ),
-        ),
-        params: ModelParams(
-          contextSize: 4096,
-          numberOfThreads: 2,
-          gpuLayers: 0,
-          device: ComputeDevice.auto,
-        ),
-      );
-
-      // Generate the response
-      final chunks = engine.create(messages, params: GenerationParams(
-        maxTokens: 512,
-        temp: 0.7,
-        topK: 40,
-        topP: 0.9,
-        stopSequences: ['\n\n'],
-      ));
-
-      // Collect the full response text
-      final buffer = StringBuffer();
-      await for (final chunk in chunks) {
-        final text = chunk.text;
-        if (text.isNotEmpty) {
-          buffer.write(text);
-        }
+      if (response.action != null) {
+        final action = PendingDeviceAction(
+          id: 'local-${response.action}',
+          action: response.action!,
+          arguments: response.arguments,
+          description: response.reply.isEmpty
+              ? response.action!
+              : response.reply,
+          requiresConfirmation: true,
+        );
+        _setPipelineState(LocalPipelineState.executingAction);
+        unawaited(_setNativeStage(LocalPipelineState.executingAction));
+        _notify();
+        await _handleDeviceAction(action, locale, generation);
+        return;
       }
 
-      // Parse the structured output using the decoder
-      final parsed = output.parse(buffer.toString());
-      // Continue with the parsed result...
-
-      // For now, just return the text as a simple reply
-      _turns.add(VoiceTurn(role: VoiceTurnRole.assistant, text: buffer.toString()));
+      final reply = response.reply.trim().isEmpty
+          ? 'Sorry, I did not understand that.'
+          : response.reply.trim();
+      _turns.add(VoiceTurn(role: VoiceTurnRole.assistant, text: reply));
+      _pending = null;
       _sending = false;
+      _error = null;
       _notice = null;
       _notify();
 
-      // Speak the reply asynchronously (pending from decoder)
-      final spoke = _pendingSpeech != null ? await _pendingSpeech! : false;
-      _pendingSpeech = null;
+      final spoke = await _speak(reply, locale, generation);
+      if (_isStale(generation)) return;
       if (!spoke) {
-        if (_replyExpectsFollowUp(buffer.toString())) {
+        if (_replyExpectsFollowUp(reply)) {
           await _startFollowUpCapture(generation);
         } else {
           await _finishTurn();
         }
       }
-      return true;
-    } on LlamaInferenceException catch (error) {
-      if (_isStale(generation)) return false;
+    } on LocalInferenceException catch (error) {
+      if (_isStale(generation)) return;
       _sending = false;
-      _error = 'Local LLM error: ${error.message}';
+      _error = error.message;
+      _setPipelineState(LocalPipelineState.error);
       _notify();
       await _finishTurn();
-      return false;
-    } catch (error) {
-      if (_isStale(generation)) return false;
+    } catch (_) {
+      if (_isStale(generation)) return;
       _sending = false;
-      _error = 'Local LLM failed: ${error.toString()}';
+      _error = 'The on-device assistant could not answer. Please try again.';
+      _setPipelineState(LocalPipelineState.error);
       _notify();
       await _finishTurn();
-      return false;
     }
+  }
+
+  String _localSystemPrompt(DateTime now) {
+    final timezone = _timezone ?? 'UTC';
+    final date =
+        '${now.year.toString().padLeft(4, '0')}-'
+        '${now.month.toString().padLeft(2, '0')}-'
+        '${now.day.toString().padLeft(2, '0')}';
+    final time =
+        '${now.hour.toString().padLeft(2, '0')}:'
+        '${now.minute.toString().padLeft(2, '0')}';
+    return 'You are Taskflow, a concise on-device voice assistant. '
+        'Current local date: $date, time: $time ($timezone). '
+        'Return only one JSON object with keys reply, action, app_name, '
+        'setting, contact_name. Empty string for unused keys. '
+        'Allowed action values: none, open_application, open_system_setting, '
+        'find_contact, initiate_call, uninstall_application.\n'
+        'Rules:\n'
+        '- To open or launch ANY app (YouTube, WhatsApp, Chrome, Camera, '
+        'Phone), use action="open_application", put the app name in app_name, '
+        'and leave setting empty. Never use open_system_setting for apps.\n'
+        '- To change/open a phone setting (Wi-Fi, Bluetooth, display, sound, '
+        'battery, etc.), use action="open_system_setting" and set setting to '
+        'one of: settings, wifi, bluetooth, location, sound, display, '
+        'battery, data_usage, airplane_mode, nfc, device_info, security, '
+        'accessibility, apps, notifications, date_time, language, storage.\n'
+        '- To dial/call someone, use action="initiate_call" and put the '
+        'person name in contact_name. To look up someone, use '
+        'action="find_contact".\n'
+        '- Creating tasks, reminders, alarms, to-do lists, sending messages, '
+        'and editing data is unavailable offline. Never claim you set an '
+        'alarm, created a task or reminder, or changed anything. If asked, '
+        'say you can only open apps, open settings, and help with contacts '
+        'and calls offline.\n'
+        '- For normal conversation, set action="none". Keep reply under 25 '
+        'words.\n'
+        'Examples:\n'
+        'User: Open YouTube\n'
+        'Assistant: {"reply":"Opening YouTube.","action":"open_application","app_name":"YouTube","setting":"","contact_name":""}\n'
+        'User: Call Steven Jones\n'
+        'Assistant: {"reply":"Calling Steven Jones.","action":"initiate_call","app_name":"","setting":"","contact_name":"Steven Jones"}\n'
+        'User: Open Wi-Fi settings\n'
+        'Assistant: {"reply":"Opening Wi-Fi settings.","action":"open_system_setting","app_name":"","setting":"wifi","contact_name":""}\n'
+        'User: Create a task to buy milk\n'
+        'Assistant: {"reply":"I cannot create tasks offline, but I can help with apps, settings, and calls.","action":"none","app_name":"","setting":"","contact_name":""}\n'
+        'User: Set an alarm for 7 am\n'
+        'Assistant: {"reply":"I cannot set alarms offline, but I can help with apps, settings, and calls.","action":"none","app_name":"","setting":"","contact_name":""}\n'
+        'User: What can you do?\n'
+        'Assistant: {"reply":"I can open apps, adjust settings, and help with calls on this device.","action":"none","app_name":"","setting":"","contact_name":""}';
   }
 
   Future<void> _handleDeviceAction(
@@ -1430,7 +1464,7 @@ class VoiceAssistantController extends ChangeNotifier {
       if (_isStale(generation)) return;
       if (contacts.isEmpty) {
         await _deliverDeviceReply(
-          'I could not find a contact named $name.',
+          "I couldn't find a contact named $name.",
           generation,
           language: language,
         );
@@ -1550,18 +1584,17 @@ class VoiceAssistantController extends ChangeNotifier {
     }
     final text = speakableText(reply);
     if (text.isEmpty) return false;
-    try {
-      // Try local Piper TTS first if available
-      if (_modelManager != null &&
-          _modelManager.isReady(LocalModelId.piper)) {
-        final success = await _runLocalPtts(text, generation);
-        if (success) return true;
-        // Fall back to cloud TTS if local fails
-      }
 
-      // Fall back to cloud TTS
+    if (_modelManager != null) {
+      final spoke = await _runLocalTts(text, reply, generation);
+      return spoke || _isStale(generation);
+    }
+
+    // Legacy/cloud path used when no on-device model manager is configured.
+    try {
       final audio = await _api.synthesizeSpeech(text, language: language);
-      if (_isStale(generation)) return false;
+      if (_isStale(generation)) return true;
+      _setPipelineState(LocalPipelineState.speaking);
       await _platform.playAudio(
         audio.bytes,
         audio.mimeType,
@@ -1589,37 +1622,41 @@ class VoiceAssistantController extends ChangeNotifier {
     }
   }
 
-  Future<bool> _runLocalPtts(String text, int generation) async {
-    if (_modelManager == null) return false;
-    // Try local Piper TTS if model is ready
-    if (_modelManager!.isReady(LocalModelId.piper)) {
-      try {
-        // Local Piper TTS via sherpa-onnx is not fully wired in this build.
-        // Fall through to cloud TTS below.
-        // TODO: Enable when local Piper is verified.
-      } catch (_) {
-        // Ignore and fall through to cloud TTS
-      }
-    }
-    // Fall back to cloud TTS
-    final profile = _profile;
-    if (profile == null ||
-        !profile.voiceEnabled ||
-        !profile.voiceRepliesEnabled) {
-      return false;
-    }
-    final textSpoken = speakableText(text);
-    if (textSpoken.isEmpty) return false;
+  Future<bool> _runLocalTts(
+    String text,
+    String reply,
+    int generation,
+  ) async {
+    final manager = _modelManager;
+    if (manager == null) return false;
     try {
-      final audio = await _api.synthesizeSpeech(textSpoken, language: locale);
-      if (_isStale(generation)) return false;
+      try {
+        await manager.ensureReady(LocalModelId.piper);
+      } on LocalModelException catch (error) {
+        throw LocalInferenceException(error.code, error.message);
+      } catch (_) {
+        throw const LocalInferenceException(
+          'tts_model_unavailable',
+          'The on-device voice could not be prepared.',
+        );
+      }
+      if (_isStale(generation)) return true;
+
+      final bytes = await LocalTts.synthesizeWavBytes(
+        modelPath: manager.filePath(LocalModelId.piper, piperModelRelative),
+        lexiconPath: manager.filePath(LocalModelId.piper, lexiconFileName),
+        tokensPath: manager.filePath(LocalModelId.piper, piperTokensRelative),
+        text: text,
+      );
+      if (_isStale(generation)) return true;
+      _setPipelineState(LocalPipelineState.speaking);
       await _platform.playAudio(
-        audio.bytes,
-        audio.mimeType,
-        followUp: _replyExpectsFollowUp(text),
+        bytes,
+        'audio/wav',
+        followUp: _replyExpectsFollowUp(reply),
       );
       return true;
-    } on ApiException catch (error) {
+    } on LocalInferenceException catch (error) {
       if (!_isStale(generation)) {
         _notice = 'Spoken reply unavailable: ${error.message}';
         _notify();
@@ -1722,7 +1759,10 @@ class VoiceAssistantController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _subscription?.cancel();
-    _modelStatusSubscription?.cancel();
+    unawaited(_pipelineStateController.close());
+    unawaited(_modelStatusController.close());
+    unawaited(_localLlm?.dispose() ?? Future<void>.value());
+    _modelManager?.removeListener(_handleModelManagerChanged);
     _api.close();
     super.dispose();
   }

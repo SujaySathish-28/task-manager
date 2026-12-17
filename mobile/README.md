@@ -129,11 +129,10 @@ Device actions (open app, call, Todo, Tasks, settings)
 ### Known Status
 
 - ✅ `flutter analyze --no-pub`: **0 errors**
-- ✅ `flutter test --no-pub` (voice_assistant_controller): **46/47 pass** (1 pre-existing message format mismatch, not code bug)
-- ✅ `flutter test --no-pub` (widget tests): **All 47 pass**
-- ⚠️ **No configured local models on device** — Models must be downloaded/verified into `getApplicationSupportDirectory()/local_models/` before real inference/benchmark verification
-- ⚠️ **Device authorization** — Connected device `10MG2KFBA1000GK` is `unauthorized`; USB debugging needs unlocking/authorizing
-- ⚠️ **1 test expectation mismatch** — `missing contact is reported without opening the dialer` expects "couldn't find a contact" but actual output is "I could not find a contact named Mom."
+- ✅ `flutter test --no-pub`: **47/47 pass**
+- ✅ **On-device verification** — On the connected arm64 phone, Whisper, Piper, and the GGUF LLM downloaded and verified on first use; typed and spoken commands were transcribed locally, answered by the local LLM, spoken by local Piper TTS, and device actions (open app, open Wi-Fi settings) executed.
+- ⚠️ **Offline capability limits** — The local assistant handles device actions (open app, open system setting, find/call contact, uninstall app). Task, reminder, alarm, and to-do creation remain unavailable offline and the assistant is prompted to say so.
+- ⚠️ **ONNX Runtime JNI workaround** — `onnxruntime-android` 1.20.0's `libonnxruntime4j_jni.so` is patched in `android/app/src/main/jniLibs/<abi>/` to require symbol version `VERS_1.28.2` so it resolves against sherpa_onnx's bundled `libonnxruntime.so`. See `android/app/build.gradle.kts`.
 
 ### Troubleshooting
 

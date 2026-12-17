@@ -9,7 +9,10 @@ import '../../../core/widgets/error_banner.dart';
 import '../../../core/widgets/microphone_permission_tile.dart';
 import '../../../core/widgets/section_card.dart';
 import '../../onboarding/presentation/assistant_profile_controller.dart';
+import '../data/local_model_manifest.dart';
+import '../data/local_model_manager.dart';
 import '../data/voice_api.dart';
+import '../data/voice_platform.dart';
 import 'voice_assistant_controller.dart';
 import 'wake_word_status.dart';
 
@@ -148,6 +151,14 @@ class _AssistantScreenState extends State<AssistantScreen> {
                     ),
                     const SizedBox(height: 20),
                     _StatusChip(phase: phase),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Stage: ${_pipelineStageLabel(controller.pipelineState)}',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        letterSpacing: 0.4,
+                      ),
+                    ),
                     const SizedBox(height: 14),
                     Text(
                       displayName,
@@ -261,6 +272,10 @@ class _AssistantScreenState extends State<AssistantScreen> {
                   ],
                 ),
               ),
+              if (controller.modelManager != null) ...[
+                const SizedBox(height: 16),
+                _ModelDownloadsCard(controller: controller),
+              ],
               if (controller.pendingConfirmation != null) ...[
                 const SizedBox(height: 16),
                 _PendingConfirmationCard(
@@ -427,6 +442,204 @@ IconData _orbIcon(VoiceAssistantPhase phase) {
     VoiceAssistantPhase.waitingForFollowUp => Icons.reply_rounded,
     VoiceAssistantPhase.error => Icons.error_rounded,
   };
+}
+
+String _pipelineStageLabel(LocalPipelineState state) {
+  return switch (state) {
+    LocalPipelineState.idle => 'idle',
+    LocalPipelineState.wakeWordListening => 'wake-word listening',
+    LocalPipelineState.wakeWordDetected => 'wake word detected',
+    LocalPipelineState.activating => 'activating assistant',
+    LocalPipelineState.listening => 'listening',
+    LocalPipelineState.transcribing => 'transcribing on device',
+    LocalPipelineState.thinking => 'thinking on device',
+    LocalPipelineState.executingAction => 'executing device action',
+    LocalPipelineState.speaking => 'speaking on device',
+    LocalPipelineState.waitingForFollowUp => 'waiting for follow-up',
+    LocalPipelineState.error => 'error',
+  };
+}
+
+String _formatBytes(int bytes) {
+  if (bytes <= 0) return '0 MB';
+  final mb = bytes / (1024 * 1024);
+  if (mb >= 100) return '${mb.toStringAsFixed(0)} MB';
+  return '${mb.toStringAsFixed(1)} MB';
+}
+
+class _ModelDownloadsCard extends StatelessWidget {
+  const _ModelDownloadsCard({required this.controller});
+
+  final VoiceAssistantController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final manager = controller.modelManager;
+    if (manager == null) return const SizedBox.shrink();
+    final specs = manager.specs
+        .where((spec) => !spec.bundled && spec.downloadable)
+        .toList(growable: false);
+    final allReady = specs.every((spec) => manager.isReady(spec.id));
+
+    return SectionCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.memory_rounded, color: scheme.primary),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'On-device models',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: allReady ? null : controller.downloadAllModels,
+                child: const Text('Download all'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Whisper, Piper, Silero VAD, and the GGUF language model are '
+            'downloaded to this phone on first use and never leave the device.',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+              height: 1.4,
+            ),
+          ),
+          const SizedBox(height: 8),
+          for (final spec in specs) ...[
+            const Divider(height: 20),
+            _ModelRow(controller: controller, spec: spec),
+          ],
+          const SizedBox(height: 6),
+          Text(
+            'Total installed size: ~${_formatBytes(totalLocalModelInstalledBytes)}. '
+            'The wake-word detector is bundled in the APK.',
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModelRow extends StatelessWidget {
+  const _ModelRow({required this.controller, required this.spec});
+
+  final VoiceAssistantController controller;
+  final LocalModelSpec spec;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final manager = controller.modelManager!;
+    final state = manager.stateFor(spec.id);
+    final ready = state.status == LocalModelInstallStatus.ready;
+    final inProgress =
+        state.status == LocalModelInstallStatus.downloading ||
+        state.status == LocalModelInstallStatus.extracting ||
+        state.status == LocalModelInstallStatus.verifying ||
+        state.status == LocalModelInstallStatus.checking;
+
+    final String subtitle;
+    if (state.status == LocalModelInstallStatus.downloading &&
+        state.totalBytes > 0) {
+      subtitle =
+          '${state.message ?? 'Downloading…'} '
+          '${_formatBytes(state.receivedBytes)} / '
+          '${_formatBytes(state.totalBytes)}';
+    } else if (state.status == LocalModelInstallStatus.error) {
+      subtitle = state.message ?? 'Download failed.';
+    } else if (ready) {
+      subtitle = 'Ready · ${_formatBytes(spec.installedBytes)} installed';
+    } else {
+      subtitle =
+          '${state.message ?? 'Not downloaded'} · '
+          '${_formatBytes(spec.downloadBytes)} download';
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    spec.title,
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    spec.description,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    subtitle,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: state.status == LocalModelInstallStatus.error
+                          ? scheme.error
+                          : ready
+                          ? scheme.primary
+                          : scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            if (ready)
+              Icon(Icons.check_circle_rounded, color: scheme.primary)
+            else if (inProgress)
+              const Padding(
+                padding: EdgeInsets.all(8),
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2.2),
+                ),
+              )
+            else
+              TextButton(
+                onPressed: () => controller.downloadModel(spec.id),
+                child: Text(
+                  state.status == LocalModelInstallStatus.error
+                      ? 'Retry'
+                      : 'Download',
+                ),
+              ),
+          ],
+        ),
+        if (inProgress) ...[
+          const SizedBox(height: 8),
+          LinearProgressIndicator(
+            value: state.progress <= 0 ? null : state.progress.clamp(0.0, 1.0),
+            minHeight: 6,
+            borderRadius: BorderRadius.circular(99),
+          ),
+        ],
+      ],
+    );
+  }
 }
 
 class _StatusChip extends StatelessWidget {

@@ -214,6 +214,14 @@ internal object AssistantBridge {
                     result.success(true)
                 }
 
+                "setStage" -> {
+                    val stage = call.argument<String>("stage").orEmpty()
+                    AssistantService.instance?.setStage(stage)
+                    result.success(true)
+                }
+
+                "storageInfo" -> result.success(AssistantService.storageInfo(context))
+
                 "playAudio" -> {
                     val bytes = call.argument<ByteArray>("bytes")
                     val mimeType = call.argument<String>("mimeType") ?: "audio/mpeg"

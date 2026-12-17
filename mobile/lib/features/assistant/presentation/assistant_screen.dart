@@ -424,6 +424,8 @@ IconData _orbIcon(VoiceAssistantPhase phase) {
     VoiceAssistantPhase.thinking => Icons.auto_awesome_rounded,
     VoiceAssistantPhase.speaking => Icons.volume_up_rounded,
     VoiceAssistantPhase.off => Icons.auto_awesome_rounded,
+    VoiceAssistantPhase.waitingForFollowUp => Icons.reply_rounded,
+    VoiceAssistantPhase.error => Icons.error_rounded,
   };
 }
 
@@ -442,6 +444,8 @@ class _StatusChip extends StatelessWidget {
       VoiceAssistantPhase.capturing => ('LISTENING TO YOU', scheme.tertiary),
       VoiceAssistantPhase.thinking => ('THINKING', scheme.secondary),
       VoiceAssistantPhase.speaking => ('SPEAKING', scheme.secondary),
+      VoiceAssistantPhase.waitingForFollowUp => ('WAITING FOR FOLLOW-UP', scheme.secondary),
+      VoiceAssistantPhase.error => ('ERROR', scheme.error),
     };
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),

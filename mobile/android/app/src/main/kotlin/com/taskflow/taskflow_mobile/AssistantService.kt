@@ -17,10 +17,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.StatFs
 import android.os.SystemClock
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.util.Log
 import java.io.File
 import java.io.IOException
@@ -31,10 +29,17 @@ import java.util.concurrent.Executors
  * Foreground service that owns all microphone work for the assistant.
  *
  * Wake-word detection (openWakeWord) only runs while the service is in the
- * `listening` state. When a keyword is detected the engine is paused before
- * Android's SpeechRecognizer starts, so the microphone is only used by one
- * component at a time. Command audio stays inside the platform speech service;
- * only the final transcript is sent to the voice backend by Flutter.
+ * `wake_word_listening` state. When a keyword is detected the engine is paused
+ * and the microphone is never used by two components at once. Command audio is
+ * captured by [LocalAudioCapture] into an app-private 16 kHz WAV file and
+ * handed to Flutter for fully on-device Whisper transcription. The service
+ * also owns interruption/cancellation, foreground notification, activation
+ * cue, and native playback of locally synthesized Piper audio.
+ *
+ * Pipeline states mirror the Dart controller's central state machine:
+ * idle, wake_word_listening, wake_word_detected, activating, listening,
+ * transcribing, thinking, executing_action, speaking, waiting_for_follow_up,
+ * error.
  */
 class AssistantService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -45,7 +50,7 @@ class AssistantService : Service() {
     }
 
     @Volatile
-    internal var state: String = STATE_OFF
+    internal var state: String = STATE_IDLE
         private set
 
     @Volatile
@@ -65,190 +70,65 @@ class AssistantService : Service() {
     private var sensitivity: Float = 0.5f
 
     private var wakeWordEngine: OpenWakeWordEngine? = null
-    private var speechRecognizer: SpeechRecognizer? = null
+    private var localCapture: LocalAudioCapture? = null
     private var mediaPlayer: MediaPlayer? = null
     private var replyAudioFile: File? = null
+    private var capturedAudioFile: File? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var audioFocusListener: AudioManager.OnAudioFocusChangeListener? = null
 
     private var isForeground = false
     private var isStopping = false
     private var turnActive = false
-    private var captureCancelled = false
-    private var preferOffline = true
-    private var retriedOnline = false
+    private var playbackPending = false
+    private var followUpAfterPlayback = false
+    private var awaitingGreeting = false
+    private var greetingExpected = false
     private var lastPartial: String = ""
     private var sessionGeneration = 0L
     private var lastWakeNotificationAt = 0L
-    private var captureAttemptId = 0
-    private var recognizerStartedAt = 0L
-    private var noSpeechRetries = 0
-    private var captureStopRequested = false
-    private var followUpAfterPlayback = false
-    private var playbackPending = false
+    private var lastWakeAtElapsed = 0L
+    private var playbackSequence = 0
+    private var captureAttempt = 0
 
     private val captureTimeout = Runnable {
-        if (state == STATE_CAPTURING) {
-            captureCancelled = true
-            speechRecognizer?.cancel()
-            destroySpeechRecognizer()
+        if (state == STATE_LISTENING) {
+            val capture = localCapture
+            localCapture = null
+            capture?.cancel()
             emitSpeechError(
                 "noSpeech",
                 "I didn't hear anything. Tap Talk and try again.",
             )
-            resumeAfterTurn()
+            finishTurnWithError()
         }
     }
 
     private val turnTimeout = Runnable {
-        if (state == STATE_THINKING || state == STATE_SPEAKING) {
+        if (
+            state == STATE_TRANSCRIBING ||
+            state == STATE_THINKING ||
+            state == STATE_EXECUTING_ACTION ||
+            state == STATE_SPEAKING ||
+            state == STATE_WAITING_FOR_FOLLOW_UP
+        ) {
+            cancelCaptureInternal()
             stopAudioInternal()
             emitSpeechError(
                 "turnTimeout",
                 "The assistant took too long. Please try again.",
             )
+            turnActive = false
             resumeAfterTurn()
         }
     }
 
-    private fun createRecognitionListener(attemptId: Int): RecognitionListener =
-        object : RecognitionListener {
-            private fun isCurrentAttempt(): Boolean =
-                attemptId == captureAttemptId && !captureCancelled
-
-            override fun onReadyForSpeech(params: Bundle?) = Unit
-
-            override fun onBeginningOfSpeech() = Unit
-
-            override fun onRmsChanged(rmsdB: Float) = Unit
-
-            override fun onBufferReceived(buffer: ByteArray?) = Unit
-
-            override fun onEndOfSpeech() {
-                if (!isCurrentAttempt()) return
-                if (state == STATE_CAPTURING) {
-                    setState(STATE_THINKING)
-                }
-            }
-
-            override fun onError(error: Int) {
-                if (!isCurrentAttempt()) return
-                if (state != STATE_CAPTURING && state != STATE_THINKING) return
-
-                val partial = lastPartial.trim()
-                if (
-                    (error == SpeechRecognizer.ERROR_NO_MATCH ||
-                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
-                    partial.isNotEmpty()
-                ) {
-                    finishCaptureSuccess(partial)
-                    return
-                }
-
-                Log.i(
-                    TAG,
-                    "Speech recognition error $error " +
-                        "(partial=${partial.length}, retries=$noSpeechRetries)",
-                )
-
-                // Some on-device recognizers end a silent session almost
-                // immediately, ignoring the requested minimum length. Retry a
-                // few times so a wake-word turn always gives the user several
-                // seconds to start speaking.
-                if (noSpeechDetected(error, partial) && canRetryNoSpeech()) {
-                    noSpeechRetries++
-                    destroySpeechRecognizer()
-                    setState(STATE_CAPTURING)
-                    mainHandler.postDelayed({
-                        if (state == STATE_CAPTURING && !isStopping) {
-                            startSpeechRecognizer(preferOffline)
-                        }
-                    }, NO_SPEECH_RETRY_DELAY_MS)
-                    return
-                }
-
-                if (preferOffline && !retriedOnline && shouldRetryOnline(error)) {
-                    retriedOnline = true
-                    preferOffline = false
-                    destroySpeechRecognizer()
-                    setState(STATE_CAPTURING)
-                    // Let the old service connection finish tearing down before
-                    // binding a fresh recognizer. Stale callbacks from the old
-                    // attempt are ignored by the attempt-id check above.
-                    mainHandler.postDelayed({
-                        if (state == STATE_CAPTURING && !isStopping) {
-                            startSpeechRecognizer(preferOffline = false)
-                        }
-                    }, ONLINE_RETRY_DELAY_MS)
-                    return
-                }
-
-                // Google's recognizer starts its offline (Soda) engine even
-                // for online requests. A missing on-device language pack must
-                // not abort an otherwise healthy online session.
-                if (
-                    !preferOffline &&
-                    (error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                        error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED)
-                ) {
-                    Log.w(TAG, "Ignoring offline language error $error during online recognition")
-                    return
-                }
-
-                val code = when (error) {
-                    SpeechRecognizer.ERROR_AUDIO -> "sttAudio"
-                    SpeechRecognizer.ERROR_CLIENT -> "sttFailed"
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "microphonePermission"
-                    SpeechRecognizer.ERROR_NETWORK,
-                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-                    SpeechRecognizer.ERROR_SERVER,
-                    SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "sttNetwork"
-                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
-                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "sttLanguage"
-                    SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "noSpeech"
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "microphoneBusy"
-                    SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "sttBusy"
-                    else -> "sttFailed"
-                }
-                val message = messageForSpeechError(code)
-                destroySpeechRecognizer()
-                if (code == "microphonePermission") {
-                    failAndStop(code, message, clearEnabled = true)
-                } else {
-                    emitSpeechError(code, message)
-                    resumeAfterTurn()
-                }
-            }
-
-            override fun onPartialResults(partialResults: Bundle?) {
-                if (!isCurrentAttempt()) return
-                val text = firstResult(partialResults) ?: return
-                lastPartial = text
-                if (state == STATE_CAPTURING && AssistantBridge.hasEventSink()) {
-                    AssistantBridge.sendEvent(
-                        mapOf("type" to "partial", "text" to text),
-                    )
-                }
-            }
-
-            override fun onResults(results: Bundle?) {
-                if (!isCurrentAttempt()) return
-                val text = firstResult(results)?.takeIf { it.isNotBlank() }
-                    ?: lastPartial.takeIf { it.isNotBlank() }
-                if (text != null) {
-                    finishCaptureSuccess(text)
-                } else {
-                    emitSpeechError(
-                        "noSpeech",
-                        "I didn't hear anything. Tap Talk and try again.",
-                    )
-                    resumeAfterTurn()
-                }
-            }
-
-            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+    private val greetingFallback = Runnable {
+        if (awaitingGreeting && state == STATE_ACTIVATING && !isStopping) {
+            awaitingGreeting = false
+            beginCapture()
         }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -291,13 +171,14 @@ class AssistantService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         cancelCaptureInternal()
         stopAudioInternal()
+        deleteCapturedAudio()
         releaseWakeWordEngine()
-        if (state != STATE_OFF) {
-            state = STATE_OFF
+        if (state != STATE_IDLE) {
+            state = STATE_IDLE
             AssistantBridge.sendEvent(
                 mapOf(
                     "type" to "state",
-                    "state" to STATE_OFF,
+                    "state" to STATE_IDLE,
                     "continuous" to false,
                 ),
             )
@@ -351,15 +232,16 @@ class AssistantService : Service() {
             return
         }
 
-        setState(STATE_STARTING)
+        setState(STATE_ACTIVATING)
         val generation = ++sessionGeneration
         initializeWakeWordAsync(generation)
     }
 
     /**
-     * Reopens the microphone after an assistant reply that expects an answer.
-     * When spoken audio is still being prepared or played, the request is
-     * deferred until playback finishes so the reply is not talked over.
+     * Reopens the microphone for a follow-up answer (or after a greeting when
+     * local speech synthesis failed). When spoken audio is still being
+     * prepared or played, the request is deferred until playback finishes so
+     * the reply is not talked over.
      */
     fun startFollowUpCapture(timeoutMs: Long? = null): Boolean {
         mainHandler.post {
@@ -371,15 +253,23 @@ class AssistantService : Service() {
                 followUpAfterPlayback = true
                 return@post
             }
+            if (awaitingGreeting) {
+                awaitingGreeting = false
+                mainHandler.removeCallbacks(greetingFallback)
+            }
+            if (localCapture != null) return@post
+            if (state == STATE_WAKE_WORD_LISTENING) {
+                pauseWakeWord()
+            }
             if (
-                state == STATE_CAPTURING ||
-                state == STATE_STARTING ||
-                state == STATE_OFF
+                state != STATE_ACTIVATING &&
+                state != STATE_WAKE_WORD_LISTENING &&
+                state != STATE_TRANSCRIBING &&
+                state != STATE_THINKING &&
+                state != STATE_EXECUTING_ACTION &&
+                state != STATE_WAITING_FOR_FOLLOW_UP
             ) {
                 return@post
-            }
-            if (state == STATE_LISTENING) {
-                pauseWakeWord()
             }
             turnActive = true
             beginCapture()
@@ -396,15 +286,9 @@ class AssistantService : Service() {
             return
         }
 
-        if (
-            state == STATE_CAPTURING ||
-            state == STATE_THINKING ||
-            state == STATE_SPEAKING
-        ) {
-            return
-        }
+        if (localCapture != null) return
 
-        val wasListening = isForeground && state == STATE_LISTENING
+        val wasListening = isForeground && state == STATE_WAKE_WORD_LISTENING
         if (!wasListening) {
             resetTransientWork()
             sessionGeneration++
@@ -447,13 +331,15 @@ class AssistantService : Service() {
 
     private fun resetTransientWork() {
         mainHandler.removeCallbacksAndMessages(null)
-        captureCancelled = true
+        awaitingGreeting = false
+        greetingExpected = false
         cancelCaptureInternal()
         stopAudioInternal()
         releaseWakeWordEngine()
         followUpAfterPlayback = false
         playbackPending = false
-        state = STATE_OFF
+        deleteCapturedAudio()
+        state = STATE_IDLE
     }
 
     private fun stopEverything(clearEnabled: Boolean) {
@@ -463,14 +349,17 @@ class AssistantService : Service() {
         isStopping = true
         sessionGeneration++
         mainHandler.removeCallbacksAndMessages(null)
-        captureCancelled = true
+        awaitingGreeting = false
+        greetingExpected = false
         cancelCaptureInternal()
         followUpAfterPlayback = false
         playbackPending = false
         stopAudioInternal()
+        deleteCapturedAudio()
         releaseWakeWordEngine()
-        if (state != STATE_OFF) {
-            setState(STATE_OFF)
+        turnActive = false
+        if (state != STATE_IDLE) {
+            setState(STATE_IDLE)
         }
         if (isForeground) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -500,6 +389,8 @@ class AssistantService : Service() {
             prefs.edit().putBoolean(KEY_ENABLED, false).apply()
         }
         sessionGeneration++
+        awaitingGreeting = false
+        greetingExpected = false
         AssistantBridge.sendEvent(
             mapOf("type" to "speechError", "code" to code, "message" to message),
         )
@@ -511,12 +402,13 @@ class AssistantService : Service() {
             )
         }
         mainHandler.removeCallbacksAndMessages(null)
-        captureCancelled = true
         cancelCaptureInternal()
         stopAudioInternal()
+        deleteCapturedAudio()
         releaseWakeWordEngine()
-        if (state != STATE_OFF) {
-            setState(STATE_OFF)
+        turnActive = false
+        if (state != STATE_ERROR && state != STATE_IDLE) {
+            setState(STATE_ERROR)
         }
         if (isForeground) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -530,11 +422,14 @@ class AssistantService : Service() {
         isStopping = true
         sessionGeneration++
         mainHandler.removeCallbacksAndMessages(null)
-        captureCancelled = true
+        awaitingGreeting = false
+        greetingExpected = false
         cancelCaptureInternal()
         stopAudioInternal()
+        deleteCapturedAudio()
         releaseWakeWordEngine()
-        if (state != STATE_OFF) setState(STATE_OFF)
+        turnActive = false
+        if (state != STATE_IDLE) setState(STATE_IDLE)
         if (isForeground) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             isForeground = false
@@ -648,7 +543,7 @@ class AssistantService : Service() {
                 mainHandler.post {
                     if (
                         !isStopping &&
-                        (state == STATE_STARTING || state == STATE_LISTENING)
+                        (state == STATE_ACTIVATING || state == STATE_WAKE_WORD_LISTENING)
                     ) {
                         AssistantBridge.sendEvent(
                             mapOf(
@@ -663,7 +558,9 @@ class AssistantService : Service() {
                 }
             },
         )
-        if (state != STATE_LISTENING) setState(STATE_LISTENING)
+        if (state != STATE_WAKE_WORD_LISTENING) {
+            setState(STATE_WAKE_WORD_LISTENING)
+        }
     }
 
     private fun thresholdForSensitivity(value: Float): Float {
@@ -672,31 +569,48 @@ class AssistantService : Service() {
     }
 
     private fun onWakeWordDetected() {
-        if (state != STATE_LISTENING || isStopping) return
+        mainHandler.post {
+            if (state != STATE_WAKE_WORD_LISTENING || isStopping) return@post
 
-        if (!AssistantBridge.hasEventSink()) {
-            val now = System.currentTimeMillis()
-            if (now - lastWakeNotificationAt > 10_000L) {
-                lastWakeNotificationAt = now
-                AssistantNotifications.postStatus(
-                    this,
-                    getString(R.string.assistant_wake_title),
-                    getString(R.string.assistant_wake_text, keyword),
-                )
+            // Debounce: ignore repeat activations from the same utterance or
+            // while a previous activation is still settling.
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastWakeAtElapsed < WAKE_COOLDOWN_MS) return@post
+            lastWakeAtElapsed = now
+
+            if (!AssistantBridge.hasEventSink()) {
+                val wallNow = System.currentTimeMillis()
+                if (wallNow - lastWakeNotificationAt > 10_000L) {
+                    lastWakeNotificationAt = wallNow
+                    AssistantNotifications.postStatus(
+                        this,
+                        getString(R.string.assistant_wake_title),
+                        getString(R.string.assistant_wake_text, keyword),
+                    )
+                }
+                return@post
             }
-            return
-        }
 
-        AssistantBridge.sendEvent(
-            mapOf(
-                "type" to "wake",
-                "profileId" to profileId,
-                "keyword" to keyword,
-            ),
-        )
-        turnActive = true
-        pauseWakeWord()
-        beginCapture()
+            AssistantBridge.sendEvent(
+                mapOf(
+                    "type" to "wake",
+                    "profileId" to profileId,
+                    "keyword" to keyword,
+                ),
+            )
+            turnActive = true
+            awaitingGreeting = true
+            greetingExpected = true
+            pauseWakeWord()
+            playActivationTone()
+            setState(STATE_WAKE_WORD_DETECTED)
+            setState(STATE_ACTIVATING)
+            mainHandler.removeCallbacks(greetingFallback)
+            // Dart answers the wake word with a local Piper greeting and calls
+            // playAudio(followUp = true). If synthesis is unavailable or slow,
+            // fall back to opening the microphone so the user is never stuck.
+            mainHandler.postDelayed(greetingFallback, GREETING_FALLBACK_MS)
+        }
     }
 
     private fun releaseWakeWordEngine() {
@@ -718,269 +632,139 @@ class AssistantService : Service() {
     }
 
     // ---------------------------------------------------------------------
-    // Speech capture
+    // Local audio capture
     // ---------------------------------------------------------------------
 
     private fun beginCapture() {
         if (isStopping) return
-        captureAttemptId++
-        captureCancelled = false
-        captureStopRequested = false
-        noSpeechRetries = 0
+        mainHandler.removeCallbacks(captureTimeout)
+        if (localCapture != null) return
+        if (playbackPending || state == STATE_SPEAKING) {
+            followUpAfterPlayback = true
+            return
+        }
+        awaitingGreeting = false
+        mainHandler.removeCallbacks(greetingFallback)
+        deleteCapturedAudio()
         turnActive = true
-        lastPartial = ""
-        preferOffline = true
-        retriedOnline = false
-        setState(STATE_CAPTURING)
-        playActivationTone()
-        mainHandler.postDelayed({
-            if (state == STATE_CAPTURING && !isStopping) {
-                startSpeechRecognizer(preferOffline = true)
-            }
-        }, ACTIVATION_SETTLE_MS)
-    }
-
-    /**
-     * Android's speech recognizers expect a region-qualified BCP-47 tag for
-     * on-device language packs. Profiles store short tags such as `en`, so
-     * fill in the device region (en -> en-US) when it is missing.
-     */
-    private fun resolvedSpeechLocale(): String {
-        val requested = localeTag.trim()
-        val locale = if (requested.isEmpty()) {
-            Locale.getDefault()
-        } else {
-            Locale.forLanguageTag(requested)
-        }
-        if (locale.language.isBlank()) return Locale.getDefault().toLanguageTag()
-        if (locale.country.isNotBlank() || locale.script.isNotBlank()) {
-            return locale.toLanguageTag()
-        }
-        val defaultLocale = Locale.getDefault()
-        val region = when {
-            defaultLocale.language.equals(locale.language, ignoreCase = true) &&
-                defaultLocale.country.isNotBlank() -> defaultLocale.country
-            locale.language.equals("en", ignoreCase = true) -> "US"
-            locale.language.equals("hi", ignoreCase = true) -> "IN"
-            else -> ""
-        }
-        return if (region.isBlank()) {
-            locale.toLanguageTag()
-        } else {
-            Locale.Builder()
-                .setLanguage(locale.language)
-                .setRegion(region)
-                .build()
-                .toLanguageTag()
-        }
-    }
-
-    private fun startSpeechRecognizer(preferOffline: Boolean) {
-        if (state != STATE_CAPTURING || isStopping) return
-        destroySpeechRecognizer()
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            emitSpeechError(
-                "sttUnavailable",
-                "Speech recognition isn't available on this device. Type your command instead.",
-            )
-            resumeAfterTurn()
-            return
-        }
-
-        val recognizer = try {
-            SpeechRecognizer.createSpeechRecognizer(this)
-        } catch (error: Exception) {
-            Log.w(TAG, "SpeechRecognizer could not be created (${error.javaClass.simpleName})")
-            emitSpeechError(
-                "sttUnavailable",
-                "Speech recognition isn't available on this device. Type your command instead.",
-            )
-            resumeAfterTurn()
-            return
-        }
-        speechRecognizer = recognizer
-        val attemptId = ++captureAttemptId
-        recognizer.setRecognitionListener(createRecognitionListener(attemptId))
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(
-                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
-            )
-            putExtra(
-                RecognizerIntent.EXTRA_LANGUAGE,
-                resolvedSpeechLocale(),
-            )
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
-            putExtra(
-                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                SPEECH_SILENCE_MS,
-            )
-            putExtra(
-                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                SPEECH_SILENCE_MS,
-            )
-            putExtra(
-                RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
-                SPEECH_MIN_LISTEN_MS,
-            )
-        }
-
+        val attempt = ++captureAttempt
+        val capture = LocalAudioCapture(applicationContext)
+        localCapture = capture
+        setState(STATE_LISTENING)
         try {
-            recognizer.startListening(intent)
-        } catch (error: Exception) {
-            Log.w(TAG, "SpeechRecognizer could not start (${error.javaClass.simpleName})")
-            destroySpeechRecognizer()
-            emitSpeechError(
-                "sttUnavailable",
-                "Speech recognition could not start. Try again.",
+            capture.start(
+                captureTimeoutMs,
+                object : LocalAudioCapture.Callback {
+                    override fun onCaptured(file: File, durationMs: Long, sampleRate: Int) {
+                        mainHandler.post {
+                            if (capture !== localCapture || attempt != captureAttempt) {
+                                file.delete()
+                                return@post
+                            }
+                            localCapture = null
+                            onAudioCaptured(file, durationMs, sampleRate)
+                        }
+                    }
+
+                    override fun onError(code: String, message: String) {
+                        mainHandler.post {
+                            if (capture !== localCapture || attempt != captureAttempt) return@post
+                            localCapture = null
+                            if (isStopping) return@post
+                            emitSpeechError(code, message)
+                            finishTurnWithError()
+                        }
+                    }
+                },
             )
-            resumeAfterTurn()
-            return
+            mainHandler.postDelayed(captureTimeout, captureTimeoutMs + 1_500L)
+        } catch (error: LocalAudioCapture.CaptureException) {
+            localCapture = null
+            emitSpeechError(error.code, error.message)
+            finishTurnWithError()
+        } catch (error: Exception) {
+            localCapture = null
+            emitSpeechError("sttAudio", "The microphone could not start. Please try again.")
+            finishTurnWithError()
         }
-        mainHandler.removeCallbacks(captureTimeout)
-        recognizerStartedAt = SystemClock.elapsedRealtime()
-        mainHandler.postDelayed(captureTimeout, captureTimeoutMs)
     }
 
-    private fun finishCaptureSuccess(rawText: String) {
-        if (!turnActive || isStopping) return
-        val text = rawText.trim().take(2_000)
-        if (text.isEmpty()) {
-            emitSpeechError(
-                "noSpeech",
-                "I didn't hear anything. Tap Talk and try again.",
-            )
+    private fun finishTurnWithError() {
+        turnActive = false
+        if (continuous) {
             resumeAfterTurn()
+        } else {
+            finishSession()
+        }
+    }
+
+    private fun onAudioCaptured(file: File, durationMs: Long, sampleRate: Int) {
+        if (isStopping || !turnActive) {
+            file.delete()
             return
         }
-
-        captureCancelled = true
+        if (state != STATE_LISTENING) {
+            file.delete()
+            return
+        }
+        if (file.length() <= LocalAudioCapture.WAV_HEADER_SIZE) {
+            file.delete()
+            emitSpeechError("noSpeech", "I didn't hear anything. Tap Talk and try again.")
+            finishTurnWithError()
+            return
+        }
+        capturedAudioFile = file
         mainHandler.removeCallbacks(captureTimeout)
-        destroySpeechRecognizer()
+        setState(STATE_TRANSCRIBING)
         lastPartial = ""
-        setState(STATE_THINKING)
-
         if (!AssistantBridge.hasEventSink()) {
-            AssistantNotifications.postStatus(
-                this,
-                getString(R.string.assistant_heard_title),
-                getString(R.string.assistant_heard_text),
+            file.delete()
+            capturedAudioFile = null
+            emitSpeechError(
+                "sttUnavailable",
+                "Open Taskflow to transcribe your command. Tap Talk and try again.",
             )
-            resumeAfterTurn()
+            finishTurnWithError()
             return
         }
-
-        AssistantBridge.sendEvent(
-            mapOf("type" to "transcript", "text" to text),
-        )
         mainHandler.removeCallbacks(turnTimeout)
-        mainHandler.postDelayed(turnTimeout, 120_000L)
+        mainHandler.postDelayed(turnTimeout, TURN_TIMEOUT_MS)
+        AssistantBridge.sendEvent(
+            mapOf(
+                "type" to "audioCaptured",
+                "path" to file.absolutePath,
+                "durationMs" to durationMs,
+                "sampleRate" to sampleRate,
+                "mimeType" to "audio/wav",
+            ),
+        )
     }
 
     /**
-     * Stop listening early (the user tapped "Done") while still letting Android
-     * deliver a final result. Falls back to the last partial transcript or a
-     * no-speech message when nothing arrives.
+     * Stop listening early (the user tapped "Done") while keeping the audio
+     * captured so far. Local endpointing/Dart decides if there was speech.
      */
     fun stopCaptureEarly() {
         mainHandler.post {
-            if (state != STATE_CAPTURING) return@post
-            captureStopRequested = true
-            try {
-                speechRecognizer?.stopListening()
-            } catch (_: Exception) {
-                // Fall through to the grace-period fallback.
-            }
-            mainHandler.postDelayed({
-                if (state != STATE_CAPTURING) return@postDelayed
-                val partial = lastPartial.trim()
-                if (partial.isNotEmpty()) {
-                    finishCaptureSuccess(partial)
-                } else {
-                    destroySpeechRecognizer()
-                    emitSpeechError(
-                        "noSpeech",
-                        "I didn't hear anything. Tap Talk and try again.",
-                    )
-                    resumeAfterTurn()
-                }
-            }, 2_500L)
+            if (state != STATE_LISTENING) return@post
+            val capture = localCapture ?: return@post
+            capture.stopEarly()
         }
     }
 
     private fun cancelCaptureInternal() {
-        captureCancelled = true
         mainHandler.removeCallbacks(captureTimeout)
-        try {
-            speechRecognizer?.cancel()
-        } catch (_: Exception) {
-            // The recognizer may already be released.
-        }
-        destroySpeechRecognizer()
+        captureAttempt++
+        val capture = localCapture
+        localCapture = null
+        capture?.cancel()
         lastPartial = ""
+        deleteCapturedAudio()
     }
 
-    private fun destroySpeechRecognizer() {
-        captureAttemptId++
-        val recognizer = speechRecognizer ?: return
-        speechRecognizer = null
-        try {
-            recognizer.setRecognitionListener(null)
-        } catch (_: Exception) {
-            // Ignore teardown races.
-        }
-        try {
-            recognizer.destroy()
-        } catch (_: Exception) {
-            // Ignore teardown races.
-        }
-    }
-
-    private fun shouldRetryOnline(error: Int): Boolean = when (error) {
-        SpeechRecognizer.ERROR_NETWORK,
-        SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-        SpeechRecognizer.ERROR_SERVER,
-        SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
-        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
-        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> true
-        else -> false
-    }
-
-    private fun noSpeechDetected(error: Int, partial: String): Boolean {
-        if (partial.isNotEmpty()) return false
-        return when (error) {
-            SpeechRecognizer.ERROR_NO_MATCH,
-            SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-            SpeechRecognizer.ERROR_CLIENT -> true
-            else -> false
-        }
-    }
-
-    private fun canRetryNoSpeech(): Boolean {
-        if (captureStopRequested || !turnActive || isStopping) return false
-        if (noSpeechRetries >= NO_SPEECH_RETRY_LIMIT) return false
-        if (recognizerStartedAt == 0L) return false
-        val sessionMs = SystemClock.elapsedRealtime() - recognizerStartedAt
-        return sessionMs in 0 until NO_SPEECH_EARLY_END_MS
-    }
-
-    private fun firstResult(bundle: Bundle?): String? {
-        val values = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-        return values?.firstOrNull { it.isNotBlank() }?.trim()
-    }
-
-    private fun messageForSpeechError(code: String): String = when (code) {
-        "noSpeech" -> "I didn't hear anything. Tap Talk and try again."
-        "sttUnavailable" -> "Speech recognition isn't available. Type your command instead."
-        "sttNetwork" -> "Speech recognition needs a connection on this device."
-        "sttLanguage" -> "English speech isn't installed on this device. Download the offline speech pack in Google settings or type your command."
-        "sttBusy" -> "Speech recognition is busy. Try again in a moment."
-        "microphoneBusy" -> "The microphone is busy. Close other recording apps and try again."
-        "microphonePermission" -> "Microphone permission is required."
-        else -> "Speech recognition failed. Please try again."
+    private fun deleteCapturedAudio() {
+        capturedAudioFile?.delete()
+        capturedAudioFile = null
     }
 
     private fun emitSpeechError(code: String, message: String) {
@@ -989,43 +773,93 @@ class AssistantService : Service() {
         )
     }
 
+    private fun messageForSpeechError(code: String): String = when (code) {
+        "noSpeech" -> "I didn't hear anything. Tap Talk and try again."
+        "sttUnavailable" -> "On-device speech recognition isn't ready. Download the speech model in Settings."
+        "sttAudio" -> "The microphone could not record audio. Please try again."
+        "microphoneBusy" -> "The microphone is busy. Close other recording apps and try again."
+        "microphonePermission" -> "Microphone permission is required."
+        else -> "Speech recognition failed. Please try again."
+    }
+
     // ---------------------------------------------------------------------
-    // Assistant turn / playback
+    // Assistant turn / stage / playback
     // ---------------------------------------------------------------------
 
     fun beginTurn(): Boolean {
-        if (state != STATE_LISTENING) return false
-        turnActive = true
-        pauseWakeWord()
-        setState(STATE_THINKING)
-        mainHandler.removeCallbacks(turnTimeout)
-        mainHandler.postDelayed(turnTimeout, 120_000L)
-        return true
+        if (state == STATE_WAKE_WORD_LISTENING) {
+            turnActive = true
+            awaitingGreeting = false
+            greetingExpected = false
+            pauseWakeWord()
+            setState(STATE_THINKING)
+            mainHandler.removeCallbacks(turnTimeout)
+            mainHandler.postDelayed(turnTimeout, TURN_TIMEOUT_MS)
+            return true
+        }
+        return false
     }
 
     fun finishTurn() {
         mainHandler.post {
-            if (state == STATE_SPEAKING || state == STATE_CAPTURING) return@post
+            if (
+                state == STATE_SPEAKING ||
+                state == STATE_LISTENING ||
+                state == STATE_WAITING_FOR_FOLLOW_UP
+            ) {
+                return@post
+            }
             if (!turnActive) return@post
             resumeAfterTurn()
         }
     }
 
+    /** Lets Flutter mirror local pipeline stages (thinking/action/spoken). */
+    fun setStage(stage: String) {
+        mainHandler.post {
+            if (isStopping || !turnActive) return@post
+            if (
+                stage != STATE_TRANSCRIBING &&
+                stage != STATE_THINKING &&
+                stage != STATE_EXECUTING_ACTION &&
+                stage != STATE_WAITING_FOR_FOLLOW_UP
+            ) {
+                return@post
+            }
+            if (state == STATE_SPEAKING || state == STATE_LISTENING) return@post
+            if (state != stage) setState(stage)
+        }
+    }
+
     fun cancelTurn() {
         mainHandler.post {
-            if (state == STATE_STARTING) {
-                stopEverything(clearEnabled = true)
+            if (state == STATE_ACTIVATING || state == STATE_WAKE_WORD_DETECTED) {
+                awaitingGreeting = false
+                greetingExpected = false
+                mainHandler.removeCallbacks(greetingFallback)
+                stopAudioInternal()
+                turnActive = false
+                if (continuous) {
+                    resumeAfterTurn()
+                } else {
+                    finishSession()
+                }
                 return@post
             }
             if (
-                state != STATE_CAPTURING &&
+                state != STATE_LISTENING &&
+                state != STATE_TRANSCRIBING &&
                 state != STATE_THINKING &&
-                state != STATE_SPEAKING
+                state != STATE_EXECUTING_ACTION &&
+                state != STATE_SPEAKING &&
+                state != STATE_WAITING_FOR_FOLLOW_UP
             ) {
                 return@post
             }
             mainHandler.removeCallbacks(turnTimeout)
-            captureCancelled = true
+            mainHandler.removeCallbacks(greetingFallback)
+            awaitingGreeting = false
+            greetingExpected = false
             cancelCaptureInternal()
             followUpAfterPlayback = false
             playbackPending = false
@@ -1042,16 +876,30 @@ class AssistantService : Service() {
     fun playAudio(bytes: ByteArray, mimeType: String, followUp: Boolean = false): Boolean {
         if (bytes.isEmpty()) return false
         mainHandler.post {
+            if (isStopping) return@post
             playbackPending = true
             followUpAfterPlayback = followUp
             mainHandler.removeCallbacks(turnTimeout)
-            if (state == STATE_LISTENING) {
+            mainHandler.removeCallbacks(greetingFallback)
+            if (awaitingGreeting) {
+                awaitingGreeting = false
+            }
+            greetingExpected = false
+            // If the greeting arrives just as the fallback opened the mic,
+            // stop that capture so the greeting is not recorded back.
+            if (localCapture != null) {
+                cancelCaptureInternal()
+                turnActive = true
+                setState(STATE_ACTIVATING)
+            }
+            if (state == STATE_WAKE_WORD_LISTENING) {
                 pauseWakeWord()
                 setState(STATE_THINKING)
             }
             val extension = if (mimeType.contains("wav", ignoreCase = true)) "wav" else "mp3"
+            val sequence = ++playbackSequence
             worker.execute {
-                val file = File(cacheDir, "assistant_reply.$extension")
+                val file = File(cacheDir, "assistant_reply_$sequence.$extension")
                 try {
                     file.writeBytes(bytes)
                 } catch (error: IOException) {
@@ -1071,6 +919,7 @@ class AssistantService : Service() {
                 followUpAfterPlayback = false
                 playbackPending = false
                 stopAudioInternal()
+                turnActive = false
                 resumeAfterTurn()
             }
         }
@@ -1095,6 +944,8 @@ class AssistantService : Service() {
             player.setOnPreparedListener {
                 requestAudioFocus(attributes)
                 setState(STATE_SPEAKING)
+                mainHandler.removeCallbacks(turnTimeout)
+                mainHandler.postDelayed(turnTimeout, TURN_TIMEOUT_MS)
                 it.start()
             }
             player.setOnCompletionListener { completed ->
@@ -1102,7 +953,7 @@ class AssistantService : Service() {
                 if (mediaPlayer === completed) mediaPlayer = null
                 abandonAudioFocus()
                 file.delete()
-                replyAudioFile = null
+                if (replyAudioFile === file) replyAudioFile = null
                 AssistantBridge.sendEvent(
                     mapOf("type" to "playback", "status" to "completed"),
                 )
@@ -1111,20 +962,31 @@ class AssistantService : Service() {
                 playbackPending = false
                 Log.i(TAG, "Playback completed (followUp=$wantsFollowUp)")
                 if (wantsFollowUp && turnActive && !isStopping) {
-                    // The assistant asked a question or is waiting for more
-                    // details; reopen the mic for the answer instead of
-                    // dropping back to wake-word detection.
-                    beginCapture()
+                    // The assistant asked a question, gave a greeting, or is
+                    // waiting for missing details; reopen the mic after a short
+                    // beat so the reply is not recorded while it still plays.
+                    setState(STATE_WAITING_FOR_FOLLOW_UP)
+                    mainHandler.removeCallbacks(captureTimeout)
+                    mainHandler.postDelayed({
+                        if (state == STATE_WAITING_FOR_FOLLOW_UP && !isStopping) {
+                            beginCapture()
+                        }
+                    }, FOLLOW_UP_DELAY_MS)
                 } else {
+                    turnActive = false
                     resumeAfterTurn()
                 }
             }
             player.setOnErrorListener { failed, _, _ ->
-                failed.release()
+                try {
+                    failed.release()
+                } catch (_: Exception) {
+                    // Ignore teardown races.
+                }
                 if (mediaPlayer === failed) mediaPlayer = null
                 abandonAudioFocus()
                 file.delete()
-                replyAudioFile = null
+                if (replyAudioFile === file) replyAudioFile = null
                 onPlaybackError()
                 true
             }
@@ -1138,7 +1000,7 @@ class AssistantService : Service() {
             }
             if (mediaPlayer === player) mediaPlayer = null
             file.delete()
-            replyAudioFile = null
+            if (replyAudioFile === file) replyAudioFile = null
             onPlaybackError()
         }
     }
@@ -1149,7 +1011,10 @@ class AssistantService : Service() {
         AssistantBridge.sendEvent(
             mapOf("type" to "playback", "status" to "error"),
         )
-        resumeAfterTurn()
+        if (turnActive) {
+            turnActive = false
+            resumeAfterTurn()
+        }
     }
 
     private fun stopAudioInternal() {
@@ -1185,6 +1050,12 @@ class AssistantService : Service() {
                         mainHandler.post {
                             if (state == STATE_SPEAKING) {
                                 stopAudioInternal()
+                                followUpAfterPlayback = false
+                                playbackPending = false
+                                turnActive = false
+                                AssistantBridge.sendEvent(
+                                    mapOf("type" to "playback", "status" to "interrupted"),
+                                )
                                 resumeAfterTurn()
                             }
                         }
@@ -1230,12 +1101,18 @@ class AssistantService : Service() {
     private fun resumeAfterTurn() {
         turnActive = false
         followUpAfterPlayback = false
+        playbackPending = false
+        awaitingGreeting = false
+        greetingExpected = false
         mainHandler.removeCallbacks(turnTimeout)
+        mainHandler.removeCallbacks(captureTimeout)
+        mainHandler.removeCallbacks(greetingFallback)
+        deleteCapturedAudio()
         if (isStopping) return
         if (continuous) {
-            setState(STATE_LISTENING)
+            setState(STATE_WAKE_WORD_LISTENING)
             mainHandler.postDelayed({
-                if (isStopping || state != STATE_LISTENING) return@postDelayed
+                if (isStopping || state != STATE_WAKE_WORD_LISTENING) return@postDelayed
                 try {
                     startWakeWordEngine()
                 } catch (error: OpenWakeWordEngine.WakeWordException) {
@@ -1256,7 +1133,7 @@ class AssistantService : Service() {
                         clearEnabled = true,
                     )
                 }
-            }, 350L)
+            }, WAKE_RESUME_DELAY_MS)
         } else {
             finishSession()
         }
@@ -1264,21 +1141,21 @@ class AssistantService : Service() {
 
     fun onUiDetached() {
         mainHandler.post {
-            when (state) {
-                STATE_CAPTURING -> {
-                    captureCancelled = true
-                    cancelCaptureInternal()
-                    turnActive = false
-                    if (continuous) resumeAfterTurn() else finishSession()
-                }
-                STATE_THINKING -> {
-                    turnActive = false
+            if (isStopping) return@post
+            if (localCapture != null || turnActive || state == STATE_SPEAKING) {
+                mainHandler.removeCallbacks(turnTimeout)
+                mainHandler.removeCallbacks(greetingFallback)
+                awaitingGreeting = false
+                greetingExpected = false
+                cancelCaptureInternal()
+                stopAudioInternal()
+                followUpAfterPlayback = false
+                playbackPending = false
+                turnActive = false
+                if (continuous) {
                     resumeAfterTurn()
-                }
-                STATE_SPEAKING -> {
-                    stopAudioInternal()
-                    turnActive = false
-                    resumeAfterTurn()
+                } else {
+                    finishSession()
                 }
             }
         }
@@ -1290,7 +1167,7 @@ class AssistantService : Service() {
 
     private fun setState(nextState: String) {
         state = nextState
-        if (nextState == STATE_OFF) {
+        if (nextState == STATE_IDLE) {
             if (isForeground) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 isForeground = false
@@ -1311,11 +1188,11 @@ class AssistantService : Service() {
     }
 
     private fun notificationText(state: String): String = when (state) {
-        STATE_STARTING -> getString(R.string.assistant_preparing)
-        STATE_LISTENING -> getString(R.string.assistant_listening, keyword)
-        STATE_CAPTURING -> getString(R.string.assistant_listening_command)
-        STATE_THINKING -> getString(R.string.assistant_thinking)
-        STATE_SPEAKING -> getString(R.string.assistant_speaking)
+        STATE_ACTIVATING, STATE_WAKE_WORD_DETECTED -> getString(R.string.assistant_preparing)
+        STATE_WAKE_WORD_LISTENING -> getString(R.string.assistant_listening, keyword)
+        STATE_LISTENING, STATE_TRANSCRIBING -> getString(R.string.assistant_listening_command)
+        STATE_THINKING, STATE_EXECUTING_ACTION -> getString(R.string.assistant_thinking)
+        STATE_SPEAKING, STATE_WAITING_FOR_FOLLOW_UP -> getString(R.string.assistant_speaking)
         else -> getString(R.string.assistant_preparing)
     }
 
@@ -1371,13 +1248,11 @@ class AssistantService : Service() {
 
     companion object {
         private const val TAG = "AssistantService"
-        private const val ONLINE_RETRY_DELAY_MS = 400L
-        private const val ACTIVATION_SETTLE_MS = 400L
-        private const val SPEECH_SILENCE_MS = 1_800
-        private const val SPEECH_MIN_LISTEN_MS = 4_000
-        private const val NO_SPEECH_RETRY_LIMIT = 3
-        private const val NO_SPEECH_RETRY_DELAY_MS = 150L
-        private const val NO_SPEECH_EARLY_END_MS = 2_500L
+        private const val TURN_TIMEOUT_MS = 120_000L
+        private const val WAKE_COOLDOWN_MS = 2_000L
+        private const val GREETING_FALLBACK_MS = 4_000L
+        private const val FOLLOW_UP_DELAY_MS = 250L
+        private const val WAKE_RESUME_DELAY_MS = 450L
 
         const val ACTION_START_LISTENING =
             "com.taskflow.taskflow_mobile.action.START_LISTENING"
@@ -1398,12 +1273,17 @@ class AssistantService : Service() {
         const val KEY_PROFILE = "profile_id"
         const val KEY_KEYWORD = "keyword"
 
-        private const val STATE_OFF = "off"
-        private const val STATE_STARTING = "starting"
+        private const val STATE_IDLE = "idle"
+        private const val STATE_WAKE_WORD_LISTENING = "wake_word_listening"
+        private const val STATE_WAKE_WORD_DETECTED = "wake_word_detected"
+        private const val STATE_ACTIVATING = "activating"
         private const val STATE_LISTENING = "listening"
-        private const val STATE_CAPTURING = "capturing"
+        private const val STATE_TRANSCRIBING = "transcribing"
         private const val STATE_THINKING = "thinking"
+        private const val STATE_EXECUTING_ACTION = "executing_action"
         private const val STATE_SPEAKING = "speaking"
+        private const val STATE_WAITING_FOR_FOLLOW_UP = "waiting_for_follow_up"
+        private const val STATE_ERROR = "error"
 
         @Volatile
         internal var instance: AssistantService? = null
@@ -1423,7 +1303,7 @@ class AssistantService : Service() {
             val service = instance
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             return mapOf(
-                "state" to (service?.state ?: STATE_OFF),
+                "state" to (service?.state ?: STATE_IDLE),
                 "continuous" to (service?.continuous ?: false),
                 "profileId" to (service?.profileId ?: prefs.getString(KEY_PROFILE, WakeWordModelStore.DEFAULT_PROFILE)),
                 "keyword" to (service?.keyword ?: prefs.getString(KEY_KEYWORD, WakeWordModelStore.KEYWORD)),
@@ -1433,12 +1313,23 @@ class AssistantService : Service() {
             )
         }
 
+        /** App-private storage headroom used before large model downloads. */
+        fun storageInfo(context: Context): Map<String, Any?> = try {
+            val stat = StatFs(context.filesDir.absolutePath)
+            mapOf(
+                "availableBytes" to stat.availableBlocksLong * stat.blockSizeLong,
+                "totalBytes" to stat.blockCountLong * stat.blockSizeLong,
+            )
+        } catch (_: Exception) {
+            emptyMap()
+        }
+
         fun hasMicrophonePermission(context: Context): Boolean =
             context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
 
         private fun speechRecognitionAvailable(context: Context): Boolean = try {
-            SpeechRecognizer.isRecognitionAvailable(context)
+            android.speech.SpeechRecognizer.isRecognitionAvailable(context)
         } catch (_: Exception) {
             false
         }

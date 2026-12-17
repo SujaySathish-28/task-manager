@@ -6,7 +6,7 @@ import 'package:taskflow_mobile/core/models/assistant_profile.dart';
 import 'package:taskflow_mobile/core/utils/timezone_service.dart';
 import 'package:taskflow_mobile/features/assistant/data/voice_api.dart';
 import 'package:taskflow_mobile/features/assistant/data/voice_platform.dart';
-import 'package:taskflow_mobile/features/assistant/presentation/voice_assistant_controller.dart';
+import 'package:taskflow_mobile/features/assistant/presentation/voice_assistant_controller.dart' as AssistantController;
 
 AssistantProfile buildProfile({
   String wakeWordProfile = 'jarvis',
@@ -281,17 +281,17 @@ class FakeTimezoneService implements TimezoneService {
 }
 
 void main() {
-  group('VoiceAssistantController', () {
+  group('AssistantController.VoiceAssistantController', () {
     late FakeVoicePlatform platform;
     late FakeVoiceApi api;
     late FakeVoicePermissions permissions;
-    late VoiceAssistantController controller;
+    late AssistantController.VoiceAssistantController controller;
 
     setUp(() {
       platform = FakeVoicePlatform();
       api = FakeVoiceApi();
       permissions = FakeVoicePermissions();
-      controller = VoiceAssistantController(
+      controller = AssistantController.VoiceAssistantController(
         platform: platform,
         api: api,
         permissions: permissions,
@@ -310,7 +310,7 @@ void main() {
       expect(controller.initialized, isTrue);
       expect(controller.platformSupported, isTrue);
       expect(controller.microphoneGranted, isTrue);
-      expect(controller.phase, VoiceAssistantPhase.off);
+      expect(controller.phase, AssistantController.VoiceAssistantPhase.off);
     });
 
     test(
@@ -497,13 +497,13 @@ void main() {
 
       expect(stopped, isTrue);
       expect(controller.continuous, isFalse);
-      expect(controller.phase, VoiceAssistantPhase.off);
+      expect(controller.phase, AssistantController.VoiceAssistantPhase.off);
       expect(platform.calls, contains('stopListening'));
     });
 
     test('dispose closes the voice API', () {
       final localApi = FakeVoiceApi();
-      final localController = VoiceAssistantController(
+      final localController = AssistantController.VoiceAssistantController(
         platform: platform,
         api: localApi,
         permissions: permissions,
@@ -611,7 +611,7 @@ void main() {
         expect(platform.dialedNumbers, isEmpty);
         expect(
           controller.deviceConfirmation?.kind,
-          DeviceConfirmationKind.call,
+          AssistantController.DeviceConfirmationKind.call,
         );
         expect(controller.deviceConfirmation?.phoneNumber, '+91 98765 43210');
         expect(
@@ -774,7 +774,7 @@ void main() {
 
         expect(
           controller.deviceConfirmation?.kind,
-          DeviceConfirmationKind.uninstall,
+          AssistantController.DeviceConfirmationKind.uninstall,
         );
         expect(
           controller.deviceConfirmation?.packageName,

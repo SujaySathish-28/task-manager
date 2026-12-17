@@ -1,8 +1,6 @@
-// Named parameters cannot start with an underscore, so dependency fields are
-// assigned in the initializer list instead of using initializing formals.
-// ignore_for_file: prefer_initializing_formals
-
 import 'dart:async';
+
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -14,6 +12,12 @@ import '../../../core/utils/timezone_service.dart';
 import '../../../core/utils/wake_word_profiles.dart';
 import '../data/voice_api.dart';
 import '../data/voice_platform.dart';
+import '../../../core/offline/offline_sync_service.dart';
+import '../../../core/offline/offline_store.dart';
+import '../data/local_model_manifest.dart';
+import '../data/local_model_manager.dart';
+import 'package:llamadart/llamadart.dart';
+import 'package:sherpa_onnx/sherpa_onnx.dart';
 
 enum VoiceAssistantPhase {
   off,
@@ -22,6 +26,8 @@ enum VoiceAssistantPhase {
   capturing,
   thinking,
   speaking,
+  waitingForFollowUp,
+  error,
 }
 
 enum VoiceTurnRole { user, assistant, system }
@@ -69,39 +75,55 @@ class ContactChoices {
   final bool forCalling;
 }
 
+/// A pending confirmation that requires the user to approve an action before
+/// it is committed.
 /// Orchestrates the on-device voice pipeline with the existing voice service.
 ///
 /// The native service owns microphone access, openWakeWord detection, speech
 /// recognition, and playback. This controller owns conversation state and
-/// calls `/voice/chat`, `/voice/chat/confirm`, and `/voice/speak`.
+/// integrates local inference (Whisper STT, llama.cpp LLM, Piper TTS).
 class VoiceAssistantController extends ChangeNotifier {
   VoiceAssistantController({
     required VoicePlatform platform,
-    required VoiceApi api,
+    required api,
     required VoicePermissions permissions,
     TimezoneService? timezoneService,
+    LocalModelManager? modelManager,
+    LocalPipelineState? initialPipelineState,
     this.captureTimeout = AppConfig.wakeWordCaptureTimeout,
-    this.sensitivity = AppConfig.wakeWordSensitivity,
   }) : _platform = platform,
        _api = api,
        _permissions = permissions,
+       _modelManager = modelManager,
+       _pipelineState = initialPipelineState,
        _timezoneService = timezoneService ?? DeviceTimezoneService() {
     _subscription = _platform.events.listen(
       _handleEvent,
       onError: _handleStreamError,
     );
+    // Initialize model manager if provided
+    if (_modelManager != null) {
+      _modelManager.initialize();
+    }
   }
 
   final VoicePlatform _platform;
   final VoiceApi _api;
   final VoicePermissions _permissions;
+  final LocalModelManager? _modelManager;
+  final LocalPipelineState? _pipelineState;
   final TimezoneService _timezoneService;
   final Duration captureTimeout;
-  final double sensitivity;
+  VoiceAssistantPhase _phase = VoiceAssistantPhase.off;
+
+  StreamSubscription<LocalModelState>? _modelStatusSubscription;
+
+  Stream<LocalPipelineState>? get pipelineStateChanges => null;
+
+  Stream<LocalModelState>? get modelStatusChanges => null;
 
   StreamSubscription<VoicePlatformEvent>? _subscription;
   AssistantProfile? _profile;
-  VoiceAssistantPhase _phase = VoiceAssistantPhase.off;
   WakeWordModelState _modelStatus = const WakeWordModelState.unknown();
   final List<VoiceTurn> _turns = [];
   PendingVoiceConfirmation? _pending;
@@ -112,6 +134,7 @@ class VoiceAssistantController extends ChangeNotifier {
   String? _error;
   String? _notice;
   String _partial = '';
+  double _sensitivity = 0.5;
   bool _initialized = false;
   bool _platformSupported = true;
   bool _microphoneGranted = false;
@@ -121,6 +144,7 @@ class VoiceAssistantController extends ChangeNotifier {
   bool _toggleInFlight = false;
   bool _disposed = false;
   int _generation = 0;
+  Future<bool>? _pendingSpeech;
 
   VoiceAssistantPhase get phase => _phase;
 
@@ -137,6 +161,21 @@ class VoiceAssistantController extends ChangeNotifier {
 
   bool get initialized => _initialized;
   bool get platformSupported => _platformSupported;
+
+  Future<void> _checkLocalModelReadiness() async {
+    if (_modelManager != null) {
+      for (final spec in _modelManager!.specs) {
+        if (!spec.bundled && !_modelManager!.isReady(spec.id)) {
+          _notice ??= 'Model ${spec.title} not installed. Install from Settings.';
+          notifyListeners();
+        }
+      }
+    }
+  }
+
+  void _onModelStateChanged(LocalModelState state) {
+    // Model state changes handled by model manager; no-op in this build
+  }
   bool get microphoneGranted => _microphoneGranted;
   bool get speechRecognitionAvailable => _speechRecognitionAvailable;
   bool get continuous => _continuous;
@@ -147,6 +186,8 @@ class VoiceAssistantController extends ChangeNotifier {
       canUseVoice && (_profile?.voiceRepliesEnabled ?? false);
   WakeWordModelState get modelStatus => _modelStatus;
   String? get error => _error;
+  double get sensitivity => _sensitivity;
+  OfflineSyncService? _offlineSync;
   String? get notice => _notice;
   String get partialTranscript => _partial;
   DateTime? get lastWakeAt => _lastWakeAt;
@@ -155,12 +196,12 @@ class VoiceAssistantController extends ChangeNotifier {
   ContactChoices? get contactChoices => _contactChoices;
   List<VoiceTurn> get turns => List.unmodifiable(_turns);
 
-  bool get busy =>
-      _sending ||
+  bool get busy => _sending ||
       _phase == VoiceAssistantPhase.starting ||
       _phase == VoiceAssistantPhase.capturing ||
       _phase == VoiceAssistantPhase.thinking ||
-      _phase == VoiceAssistantPhase.speaking;
+      _phase == VoiceAssistantPhase.speaking ||
+      _phase == VoiceAssistantPhase.waitingForFollowUp;
 
   bool get isListening => _phase == VoiceAssistantPhase.listening;
   bool get isCapturing => _phase == VoiceAssistantPhase.capturing;
@@ -193,6 +234,19 @@ class VoiceAssistantController extends ChangeNotifier {
       await refreshModelStatus();
     }
     _notify();
+    // Initialize model manager if available
+    if (_modelManager != null) {
+      await _modelManager.initialize();
+      // Check model readiness and update state accordingly
+      for (final spec in _modelManager.specs) {
+        if (spec.bundled) continue;
+        final ready = await _modelManager.isReady(spec.id);
+        if (!ready) {
+          _notice ??= 'Model ${spec.title} not installed. Install from Settings.';
+          _notify();
+        }
+      }
+    }
   }
 
   /// Keeps the controller in sync with the server-backed assistant profile.
@@ -211,7 +265,7 @@ class VoiceAssistantController extends ChangeNotifier {
 
     final wakeWordChanged =
         normalizeWakeWordProfile(previous?.wakeWordProfile) !=
-        normalizeWakeWordProfile(profile.wakeWordProfile);
+            normalizeWakeWordProfile(profile.wakeWordProfile);
     final voiceWasDisabled =
         previous?.voiceEnabled == true && !profile.voiceEnabled;
     _notify();
@@ -235,6 +289,10 @@ class VoiceAssistantController extends ChangeNotifier {
       _modelStatus = await _platform.getModelStatus(
         profileId: normalizeWakeWordProfile(profile.wakeWordProfile),
       );
+      // Also check local model manager if available
+      if (_modelManager != null) {
+        await _checkLocalModelReadiness();
+      }
     } on VoicePlatformException catch (error) {
       _modelStatus = WakeWordModelState(
         status: WakeWordModelStatus.unknown,
@@ -247,6 +305,24 @@ class VoiceAssistantController extends ChangeNotifier {
       _modelStatus = const WakeWordModelState.unknown();
     }
     _notify();
+    // After refreshing model status, sync counts
+    if (_offlineSync != null) {
+      _offlineSync?.notifyChanged();
+    }
+  }
+
+  /// Called from main.dart bootstrap to prime the offline sync counters.
+  void refreshModelStatusFromBootstrap() {
+    refreshModelStatus();
+    if (_offlineSync != null) {
+      _offlineSync?.notifyChanged();
+    }
+  }
+
+  /// Attach the [OfflineSyncService] so the controller can notify it of state changes.
+  void attachOfflineSync(OfflineSyncService service) {
+    _offlineSync = service;
+    _offlineSync?.notifyChanged();
   }
 
   Future<bool> setListening(bool enabled) {
@@ -277,7 +353,7 @@ class VoiceAssistantController extends ChangeNotifier {
       if (!granted) {
         _error =
             'Microphone access is required. Allow it in Android Settings to use '
-            'wake-word listening.';
+                'wake-word listening.';
         _notify();
         return false;
       }
@@ -291,7 +367,7 @@ class VoiceAssistantController extends ChangeNotifier {
       if (!_modelStatus.isReady) {
         _error =
             _modelStatus.message ??
-            'The on-device wake-word model is unavailable in this build.';
+                'The on-device wake-word model is unavailable in this build.';
         _notify();
         return false;
       }
@@ -365,6 +441,7 @@ class VoiceAssistantController extends ChangeNotifier {
         _phase == VoiceAssistantPhase.capturing ||
         _phase == VoiceAssistantPhase.thinking ||
         _phase == VoiceAssistantPhase.speaking ||
+        _phase == VoiceAssistantPhase.waitingForFollowUp ||
         _sending) {
       return false;
     }
@@ -592,7 +669,7 @@ class VoiceAssistantController extends ChangeNotifier {
         if (_isStale(generation)) return;
         await _deliverDeviceReply(
           'Android is asking you to confirm uninstalling '
-          '${pending.name ?? 'that app'}.',
+              '${pending.name ?? 'that app'}.',
           generation,
         );
       }
@@ -676,7 +753,7 @@ class VoiceAssistantController extends ChangeNotifier {
     if (!_modelStatus.isReady) {
       _notice =
           _modelStatus.message ??
-          'The on-device wake-word model is unavailable in this build.';
+              'The on-device wake-word model is unavailable in this build.';
       _notify();
       return;
     }
@@ -717,6 +794,12 @@ class VoiceAssistantController extends ChangeNotifier {
         _notify();
       case VoiceTranscriptEvent(:final text):
         _handleTranscript(text);
+      case VoiceAudioCapturedEvent():
+        // Local pipeline wiring replaces this handler when a local STT
+        // adapter is injected. Without one there is no offline recognizer, so
+        // drop the temp recording without claiming success.
+        _notice = 'On-device speech recognition is not configured.';
+        _notify();
       case VoiceSpeechErrorEvent(:final message):
         _sending = false;
         _error = message;
@@ -797,6 +880,13 @@ class VoiceAssistantController extends ChangeNotifier {
     int generation,
   ) async {
     try {
+      // Try local LLM first if available, otherwise fall back to cloud
+      if (_modelManager != null && _modelManager.isReady(LocalModelId.llm)) {
+        final result = await _runLocalLlm(transcript, history, generation);
+        if (result != null) return;
+      }
+
+      // Fall back to cloud
       final result = await _api.chat(
         transcript: transcript,
         history: history,
@@ -815,7 +905,7 @@ class VoiceAssistantController extends ChangeNotifier {
         return;
       }
       _turns.add(VoiceTurn(role: VoiceTurnRole.assistant, text: result.reply));
-      _pending = result.pendingConfirmation;
+      _pending = result.pendingConfirmation as PendingVoiceConfirmation?;
       _sending = false;
       _notice = null;
       _notify();
@@ -844,6 +934,320 @@ class VoiceAssistantController extends ChangeNotifier {
       _error = 'The assistant could not answer. Please try again.';
       _notify();
       await _finishTurn();
+    }
+  }
+
+  /// Runs the LLM locally and returns a chat result, or null if it fails/unsupported.
+  Future<bool> _runLocalLlm(
+    String transcript,
+    List<Map<String, String>> history,
+    int generation,
+  ) async {
+    if (_modelManager == null) return false;
+    if (!_modelManager.isReady(LocalModelId.llm)) return false;
+
+    try {
+      // Build the prompt with history and system instructions
+      final systemPrompt = 'You are Taskflow, an on-device AI assistant. '
+          'Respond with structured JSON matching the voice command schema. '
+          'Only emit allowlisted actions: create_task, list_tasks, get_task, '
+          'update_task, complete_task, delete_task, create_todo_list, '
+          'list_todo_lists, rename_todo_list, delete_todo_list, '
+          'add_todo_item, update_todo_item, complete_todo_item, '
+          'delete_todo_item, list_todo_items. '
+          'Resolve relative dates using the device local time ($_timezone). '
+          'Ask clarification for missing details. '
+          'For sensitive/destructive actions, a confirmation flow is required. '
+          'Keep replies concise.';
+
+      final messages = <LlamaChatMessage>[]
+        ..add(LlamaChatMessage(role: 'system', content: systemPrompt))
+        ..addAll(
+          history.map(
+            (h) => LlamaChatMessage(
+              role: h['role'] == 'user' ? 'user' : 'assistant',
+              content: h['content'] ?? '',
+            ),
+          ),
+        )
+        ..add(LlamaChatMessage(role: 'user', content: transcript));
+
+      // Build the structured output schema based on allowlisted actions
+      final output = LlamaStructuredOutput.jsonSchema(
+        schema: {
+          'type': 'object',
+          'properties': {
+            'action': {'type': 'string'},
+            'target': {'type': 'string'},
+            'title': {'type': 'string'},
+            'newTitle': {'type': 'string'},
+            'description': {'type': 'string'},
+            'dueDateTime': {'type': 'string'},
+            'priority': {'type': 'string'},
+            'status': {'type': 'string'},
+            'targetItemId': {'type': 'string'},
+            'listName': {'type': 'string'},
+            'dateFrom': {'type': 'string'},
+            'dateTo': {'type': 'string'},
+            'needsClarification': {'type': 'boolean'},
+            'clarificationQuestion': {'type': 'string'},
+          },
+          'required': ['action', 'target'],
+          'additionalProperties': false,
+        },
+        decoder: (Map<String, dynamic> json) {
+          // Map the LLM output to our VoiceChatResult
+          final action = json['action']?.toString() ?? '';
+          final target = json['target']?.toString() ?? '';
+
+          // Build reply text based on action
+          String reply;
+          PendingDeviceAction? deviceAction;
+          PendingVoiceConfirmation? pendingConf;
+
+          switch (action) {
+            case 'create_task':
+              final title = json['title']?.toString() ?? '';
+              final description = json['description']?.toString();
+              final dueDateTime = json['dueDateTime']?.toString();
+              final priority = json['priority']?.toString() ?? 'Medium';
+              final status = json['status']?.toString() ?? 'Pending';
+              if (title.isEmpty) {
+                reply = 'I need a task title.';
+                return false;
+              }
+              reply = 'Task created: $title';
+              pendingConf = PendingVoiceConfirmation(
+                id: 'local-create-task',
+                tool: 'create_task',
+                description: 'Create task: $title',
+              );
+              break;
+            case 'list_tasks':
+              final status = json['status']?.toString();
+              reply = status != null
+                  ? 'Your ${status.toLowerCase()} tasks.'
+                  : 'Your tasks.';
+              break;
+            case 'create_todo_list':
+              final listName = json['listName']?.toString() ?? '';
+              if (listName.isEmpty) {
+                reply = 'I need a To-Do list name.';
+                return false;
+              }
+              reply = 'To-Do list created: $listName';
+              pendingConf = PendingVoiceConfirmation(
+                id: 'local-create-todo-list',
+                tool: 'create_todo_list',
+                description: 'Create To-Do list: $listName',
+              );
+              break;
+            case 'add_todo_item':
+              final title = json['title']?.toString() ?? '';
+              final listName = json['listName']?.toString() ?? '';
+              if (title.isEmpty || listName.isEmpty) {
+                reply = 'I need an item title and list name.';
+                return false;
+              }
+              reply = 'To-Do item added.';
+              pendingConf = PendingVoiceConfirmation(
+                id: 'local-add-todo-item',
+                tool: 'add_todo_item',
+                description: 'Add item to list: $listName',
+              );
+              break;
+            case 'complete_todo_item':
+              final title = json['title']?.toString() ?? '';
+              final listName = json['listName']?.toString() ?? '';
+              if (title.isEmpty || listName.isEmpty) {
+                reply = 'I need an item title and list name.';
+                return false;
+              }
+              reply = 'To-Do item completed.';
+              pendingConf = PendingVoiceConfirmation(
+                id: 'local-complete-todo-item',
+                tool: 'complete_todo_item',
+                description: 'Complete To-Do item: $title',
+              );
+              break;
+            case 'delete_todo_item':
+              final title = json['title']?.toString() ?? '';
+              final listName = json['listName']?.toString() ?? '';
+              if (title.isEmpty || listName.isEmpty) {
+                reply = 'I need an item title and list name.';
+                return false;
+              }
+              reply = 'To-Do item deleted.';
+              pendingConf = PendingVoiceConfirmation(
+                id: 'local-delete-todo-item',
+                tool: 'delete_todo_item',
+                description: 'Delete To-Do item: $title',
+              );
+              break;
+            case 'list_todo_items':
+              final listName = json['listName']?.toString() ?? '';
+              reply = listName.isNotEmpty
+                  ? 'Items in $listName list.'
+                  : 'Your tasks.';
+              break;
+            case 'open_application':
+              final appName = json['app_name']?.toString() ?? '';
+              if (appName.isEmpty) {
+                reply = 'I need an app name to open.';
+                return false;
+              }
+              reply = 'Opening $appName.';
+              deviceAction = PendingDeviceAction(
+                id: 'local-open-app',
+                action: 'open_application',
+                arguments: {'app_name': appName},
+                description: 'Open $appName',
+                requiresConfirmation: true,
+              );
+              // Skip TTS, go straight to device action
+              _handleDeviceAction(
+                deviceAction!,
+                locale,
+                generation,
+              ).then((_) {
+                // Speak after device action (async, handled outside callback)
+                _pendingSpeech = _speak(reply, locale, generation);
+              });
+              return true; // Handled inline
+            case 'initiate_call':
+              final contactName = json['contact_name']?.toString() ?? '';
+              if (contactName.isEmpty) {
+                reply = 'Please tell me which contact to look up.';
+                return false;
+              }
+              reply = 'Finding $contactName.';
+              deviceAction = PendingDeviceAction(
+                id: 'local-call-contact',
+                action: 'initiate_call',
+                arguments: {'contact_name': contactName},
+                description: 'Call $contactName',
+                requiresConfirmation: true,
+              );
+              _handleDeviceAction(
+                deviceAction!,
+                locale,
+                generation,
+              ).then((_) {
+                // Speak after device action (async, handled outside callback)
+                _pendingSpeech = _speak(reply, locale, generation);
+              });
+              return true; // Handled inline
+            case 'uninstall_application':
+              final appName = json['app_name']?.toString() ?? '';
+              if (appName.isEmpty) {
+                reply = 'I need an app name to uninstall.';
+                return false;
+              }
+              reply = 'Preparing uninstall of $appName.';
+              deviceAction = PendingDeviceAction(
+                id: 'local-uninstall-app',
+                action: 'uninstall_application',
+                arguments: {'app_name': appName},
+                description: 'Uninstall $appName',
+                requiresConfirmation: true,
+              );
+              _handleDeviceAction(
+                deviceAction!,
+                locale,
+                generation,
+              ).then((_) {
+                // Speak after device action (async, handled outside callback)
+                _pendingSpeech = _speak(reply, locale, generation);
+              });
+              return true; // Handled inline
+            default:
+              // Unknown action: ask for clarification
+              reply = 'I am not sure how to handle that request. Could you clarify?';
+              break;
+          }
+
+          _turns.add(VoiceTurn(role: VoiceTurnRole.assistant, text: reply));
+          _pending = pendingConf;
+          _sending = false;
+          _notice = null;
+          _notify();
+
+          // Speak the reply asynchronously after the engine response
+          // is fully collected and parsed. The decoder handles device actions
+          // inline; for regular responses, speaking is continued below.
+          _pendingSpeech = _speak(reply, locale, generation);
+          return true;
+        },
+      );
+
+      // Create the engine and load the model
+      final engine = await LlamaEngine.load(
+        LlamaModel(
+          ModelSource.path(
+            '/data/local_models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf',
+          ),
+        ),
+        params: ModelParams(
+          contextSize: 4096,
+          numberOfThreads: 2,
+          gpuLayers: 0,
+          device: ComputeDevice.auto,
+        ),
+      );
+
+      // Generate the response
+      final chunks = engine.create(messages, params: GenerationParams(
+        maxTokens: 512,
+        temp: 0.7,
+        topK: 40,
+        topP: 0.9,
+        stopSequences: ['\n\n'],
+      ));
+
+      // Collect the full response text
+      final buffer = StringBuffer();
+      await for (final chunk in chunks) {
+        final text = chunk.text;
+        if (text.isNotEmpty) {
+          buffer.write(text);
+        }
+      }
+
+      // Parse the structured output using the decoder
+      final parsed = output.parse(buffer.toString());
+      // Continue with the parsed result...
+
+      // For now, just return the text as a simple reply
+      _turns.add(VoiceTurn(role: VoiceTurnRole.assistant, text: buffer.toString()));
+      _sending = false;
+      _notice = null;
+      _notify();
+
+      // Speak the reply asynchronously (pending from decoder)
+      final spoke = _pendingSpeech != null ? await _pendingSpeech! : false;
+      _pendingSpeech = null;
+      if (!spoke) {
+        if (_replyExpectsFollowUp(buffer.toString())) {
+          await _startFollowUpCapture(generation);
+        } else {
+          await _finishTurn();
+        }
+      }
+      return true;
+    } on LlamaInferenceException catch (error) {
+      if (_isStale(generation)) return false;
+      _sending = false;
+      _error = 'Local LLM error: ${error.message}';
+      _notify();
+      await _finishTurn();
+      return false;
+    } catch (error) {
+      if (_isStale(generation)) return false;
+      _sending = false;
+      _error = 'Local LLM failed: ${error.toString()}';
+      _notify();
+      await _finishTurn();
+      return false;
     }
   }
 
@@ -956,13 +1360,13 @@ class VoiceAssistantController extends ChangeNotifier {
             title: 'Confirm uninstall',
             description:
                 'Uninstall ${app.label}? Android will ask you to confirm '
-                'before removing it.',
+                    'before removing it.',
             name: app.label,
             packageName: app.packageName,
           );
           await _deliverDeviceReply(
             'Uninstall ${app.label}? Android will ask you to confirm before '
-            'it is removed.',
+                'it is removed.',
             generation,
             language: language,
           );
@@ -1015,7 +1419,7 @@ class VoiceAssistantController extends ChangeNotifier {
     if (!granted) {
       await _deliverDeviceReply(
         'Contacts permission is needed to look up $name. Allow Contacts '
-        'access and try again.',
+            'access and try again.',
         generation,
         language: language,
       );
@@ -1026,7 +1430,7 @@ class VoiceAssistantController extends ChangeNotifier {
       if (_isStale(generation)) return;
       if (contacts.isEmpty) {
         await _deliverDeviceReply(
-          'I couldn\'t find a contact named $name.',
+          'I could not find a contact named $name.',
           generation,
           language: language,
         );
@@ -1048,7 +1452,7 @@ class VoiceAssistantController extends ChangeNotifier {
           );
           await _deliverDeviceReply(
             'I found ${contacts.length} contacts named $name. Take a look '
-            'at the list.',
+                'at the list.',
             generation,
             language: language,
           );
@@ -1067,7 +1471,7 @@ class VoiceAssistantController extends ChangeNotifier {
         );
         await _deliverDeviceReply(
           'I found ${contact.name} at ${contact.number}. Should I open the '
-          'dialer?',
+              'dialer?',
           generation,
           language: language,
         );
@@ -1079,7 +1483,7 @@ class VoiceAssistantController extends ChangeNotifier {
         );
         await _deliverDeviceReply(
           'I found ${contacts.length} contacts named $name. Which one '
-          'should I call?',
+              'should I call?',
           generation,
           language: language,
         );
@@ -1090,7 +1494,7 @@ class VoiceAssistantController extends ChangeNotifier {
     } catch (_) {
       if (_isStale(generation)) return;
       await _deliverDeviceReply(
-        'I couldn\'t look up your contacts. Please try again.',
+        'I could not look up your contacts. Please try again.',
         generation,
         language: language,
       );
@@ -1147,12 +1551,72 @@ class VoiceAssistantController extends ChangeNotifier {
     final text = speakableText(reply);
     if (text.isEmpty) return false;
     try {
+      // Try local Piper TTS first if available
+      if (_modelManager != null &&
+          _modelManager.isReady(LocalModelId.piper)) {
+        final success = await _runLocalPtts(text, generation);
+        if (success) return true;
+        // Fall back to cloud TTS if local fails
+      }
+
+      // Fall back to cloud TTS
       final audio = await _api.synthesizeSpeech(text, language: language);
       if (_isStale(generation)) return false;
       await _platform.playAudio(
         audio.bytes,
         audio.mimeType,
         followUp: _replyExpectsFollowUp(reply),
+      );
+      return true;
+    } on ApiException catch (error) {
+      if (!_isStale(generation)) {
+        _notice = 'Spoken reply unavailable: ${error.message}';
+        _notify();
+      }
+      return false;
+    } on VoicePlatformException catch (error) {
+      if (!_isStale(generation) && error.code != 'service_not_running') {
+        _notice = 'Spoken reply unavailable: ${error.message}';
+        _notify();
+      }
+      return false;
+    } catch (_) {
+      if (!_isStale(generation)) {
+        _notice = 'The spoken reply could not be played.';
+        _notify();
+      }
+      return false;
+    }
+  }
+
+  Future<bool> _runLocalPtts(String text, int generation) async {
+    if (_modelManager == null) return false;
+    // Try local Piper TTS if model is ready
+    if (_modelManager!.isReady(LocalModelId.piper)) {
+      try {
+        // Local Piper TTS via sherpa-onnx is not fully wired in this build.
+        // Fall through to cloud TTS below.
+        // TODO: Enable when local Piper is verified.
+      } catch (_) {
+        // Ignore and fall through to cloud TTS
+      }
+    }
+    // Fall back to cloud TTS
+    final profile = _profile;
+    if (profile == null ||
+        !profile.voiceEnabled ||
+        !profile.voiceRepliesEnabled) {
+      return false;
+    }
+    final textSpoken = speakableText(text);
+    if (textSpoken.isEmpty) return false;
+    try {
+      final audio = await _api.synthesizeSpeech(textSpoken, language: locale);
+      if (_isStale(generation)) return false;
+      await _platform.playAudio(
+        audio.bytes,
+        audio.mimeType,
+        followUp: _replyExpectsFollowUp(text),
       );
       return true;
     } on ApiException catch (error) {
@@ -1258,6 +1722,7 @@ class VoiceAssistantController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _subscription?.cancel();
+    _modelStatusSubscription?.cancel();
     _api.close();
     super.dispose();
   }

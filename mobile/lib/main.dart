@@ -1,5 +1,6 @@
 ﻿import 'dart:async';
 
+import 'package:flutter/material.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -8,6 +9,8 @@ import 'core/config/app_config.dart';
 import 'core/config/server_config.dart';
 import 'core/network/api_client.dart';
 import 'core/notifications/notification_service.dart';
+import 'core/offline/offline_sync_service.dart';
+import 'core/offline/offline_store.dart';
 import 'core/storage/secure_token_store.dart';
 import 'features/alarms/data/alarm_repository.dart';
 import 'features/alarms/presentation/alarm_controller.dart';
@@ -55,6 +58,8 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
   late final NotificationService _notificationService;
   late final HttpVoiceApi _voiceApi;
   late final VoiceAssistantController _voiceController;
+  late final OfflineStore _offlineStore;
+  late final OfflineSyncService _offlineSync;
 
   @override
   void initState() {
@@ -62,10 +67,6 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     _tokenStore = SecureTokenStore();
     _notificationService = NotificationService();
     _serverConfig = ServerConfig(initialBaseUrl: widget.initialApiBaseUrl);
-    _apiClient = ApiClient(
-      baseUrl: _serverConfig.apiBaseUrl,
-      tokenProvider: _tokenStore.read,
-    );
     _serverConfig.addListener(_handleServerConfigChanged);
     _authController = AuthController(
       HttpAuthRepository(_apiClient, _tokenStore),
@@ -79,6 +80,9 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     _alarmController = AlarmController(LocalAlarmRepository(_notificationService));
     _dashboardRepository = HttpDashboardRepository(_apiClient);
 
+    _offlineStore = OfflineStore();
+    _offlineSync = OfflineSyncService();
+
     _voiceApi = HttpVoiceApi(
       baseUrl: _deriveVoiceApiUrl(_serverConfig.apiBaseUrl),
       tokenProvider: _tokenStore.read,
@@ -87,7 +91,8 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
       platform: MethodChannelVoicePlatform(),
       api: _voiceApi,
       permissions: PermissionHandlerVoicePermissions(),
-    );
+    )..refreshModelStatus()..attachOfflineSync(_offlineSync);
+
     _voiceApi.onUnauthorized = () {
       unawaited(_authController.handleUnauthorized());
     };
@@ -168,6 +173,8 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
         ChangeNotifierProvider<ReminderController>.value(value: _reminderController),
         ChangeNotifierProvider<AlarmController>.value(value: _alarmController),
         Provider<DashboardRepository>.value(value: _dashboardRepository),
+        ChangeNotifierProvider<OfflineSyncService>.value(value: _offlineSync),
+        Provider<OfflineStore>.value(value: _offlineStore),
       ],
       child: const TaskflowApp(),
     );

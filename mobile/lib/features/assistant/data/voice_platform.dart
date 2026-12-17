@@ -51,14 +51,79 @@ enum VoiceRuntimeState {
   speaking,
 }
 
+/// Centralized local assistant pipeline states mirrored from the native
+/// service and owned by the Dart controller.
+enum LocalPipelineState {
+  idle,
+  wakeWordListening,
+  wakeWordDetected,
+  activating,
+  listening,
+  transcribing,
+  thinking,
+  executingAction,
+  speaking,
+  waitingForFollowUp,
+  error,
+}
+
+String localPipelineStateName(LocalPipelineState state) {
+  return switch (state) {
+    LocalPipelineState.idle => 'idle',
+    LocalPipelineState.wakeWordListening => 'wake_word_listening',
+    LocalPipelineState.wakeWordDetected => 'wake_word_detected',
+    LocalPipelineState.activating => 'activating',
+    LocalPipelineState.listening => 'listening',
+    LocalPipelineState.transcribing => 'transcribing',
+    LocalPipelineState.thinking => 'thinking',
+    LocalPipelineState.executingAction => 'executing_action',
+    LocalPipelineState.speaking => 'speaking',
+    LocalPipelineState.waitingForFollowUp => 'waiting_for_follow_up',
+    LocalPipelineState.error => 'error',
+  };
+}
+
+LocalPipelineState parseLocalPipelineState(Object? value) {
+  return switch (value?.toString()) {
+    'idle' || 'off' => LocalPipelineState.idle,
+    'wake_word_listening' || 'listen' => LocalPipelineState.wakeWordListening,
+    'wake_word_detected' => LocalPipelineState.wakeWordDetected,
+    'activating' || 'starting' => LocalPipelineState.activating,
+    'listening' || 'capturing' => LocalPipelineState.listening,
+    'transcribing' => LocalPipelineState.transcribing,
+    'thinking' => LocalPipelineState.thinking,
+    'executing_action' => LocalPipelineState.executingAction,
+    'speaking' => LocalPipelineState.speaking,
+    'waiting_for_follow_up' => LocalPipelineState.waitingForFollowUp,
+    'error' => LocalPipelineState.error,
+    _ => LocalPipelineState.idle,
+  };
+}
+
+/// Legacy runtime states are kept so existing callers and cloud fallback
+/// screens keep working. Native pipeline states map onto the closest legacy
+/// value; new code should read [LocalPipelineState] directly.
 VoiceRuntimeState parseVoiceRuntimeState(Object? value) {
   return switch (value?.toString()) {
-    'starting' => VoiceRuntimeState.starting,
-    'listening' => VoiceRuntimeState.listening,
+    'starting' || 'activating' || 'wake_word_detected' =>
+      VoiceRuntimeState.starting,
+    'listening' || 'wake_word_listening' => VoiceRuntimeState.listening,
     'capturing' => VoiceRuntimeState.capturing,
-    'thinking' => VoiceRuntimeState.thinking,
-    'speaking' => VoiceRuntimeState.speaking,
+    'thinking' || 'transcribing' || 'executing_action' =>
+      VoiceRuntimeState.thinking,
+    'speaking' || 'waiting_for_follow_up' => VoiceRuntimeState.speaking,
     _ => VoiceRuntimeState.off,
+  };
+}
+
+LocalPipelineState pipelineStateFromRuntime(VoiceRuntimeState state) {
+  return switch (state) {
+    VoiceRuntimeState.off => LocalPipelineState.idle,
+    VoiceRuntimeState.starting => LocalPipelineState.activating,
+    VoiceRuntimeState.listening => LocalPipelineState.wakeWordListening,
+    VoiceRuntimeState.capturing => LocalPipelineState.listening,
+    VoiceRuntimeState.thinking => LocalPipelineState.thinking,
+    VoiceRuntimeState.speaking => LocalPipelineState.speaking,
   };
 }
 
@@ -94,6 +159,20 @@ class WakeWordModelState {
   }
 }
 
+const Set<String> _knownPipelineStates = {
+  'idle',
+  'wake_word_listening',
+  'wake_word_detected',
+  'activating',
+  'listening',
+  'transcribing',
+  'thinking',
+  'executing_action',
+  'speaking',
+  'waiting_for_follow_up',
+  'error',
+};
+
 class VoicePlatformSnapshot {
   const VoicePlatformSnapshot({
     required this.state,
@@ -103,9 +182,14 @@ class VoicePlatformSnapshot {
     required this.microphoneGranted,
     required this.speechRecognitionAvailable,
     required this.enabledPreference,
+    this.pipelineState,
   });
 
   final VoiceRuntimeState state;
+  final LocalPipelineState? pipelineState;
+
+  LocalPipelineState get effectivePipelineState =>
+      pipelineState ?? pipelineStateFromRuntime(state);
   final bool continuous;
   final String? profileId;
   final String? keyword;
@@ -114,8 +198,20 @@ class VoicePlatformSnapshot {
   final bool enabledPreference;
 
   factory VoicePlatformSnapshot.fromMap(Map<String, dynamic> map) {
+    final rawState = map['state']?.toString();
+    final parsedPipeline = rawState == null
+        ? null
+        : parseLocalPipelineState(rawState);
     return VoicePlatformSnapshot(
-      state: parseVoiceRuntimeState(map['state']),
+      state: parseVoiceRuntimeState(rawState),
+      pipelineState:
+          rawState == 'idle' ||
+              rawState == 'off' ||
+              parsedPipeline != null &&
+                  rawState != null &&
+                  _knownPipelineStates.contains(rawState)
+          ? parsedPipeline
+          : null,
       continuous: map['continuous'] == true,
       profileId: map['profileId']?.toString(),
       keyword: map['keyword']?.toString(),
@@ -137,13 +233,18 @@ class VoiceStateEvent extends VoicePlatformEvent {
     this.profileId,
     this.keyword,
     this.message,
+    this.pipelineState,
   });
 
   final VoiceRuntimeState state;
+  final LocalPipelineState? pipelineState;
   final bool continuous;
   final String? profileId;
   final String? keyword;
   final String? message;
+
+  LocalPipelineState get effectivePipelineState =>
+      pipelineState ?? pipelineStateFromRuntime(state);
 }
 
 class VoiceSnapshotEvent extends VoicePlatformEvent {
@@ -169,6 +270,45 @@ class VoiceTranscriptEvent extends VoicePlatformEvent {
   const VoiceTranscriptEvent(this.text);
 
   final String text;
+}
+
+/// Native audio capture finished. The WAV file lives in app-private storage
+/// and is handed to the local Whisper recognizer; it is never uploaded.
+class VoiceAudioCapturedEvent extends VoicePlatformEvent {
+  const VoiceAudioCapturedEvent({
+    required this.path,
+    required this.durationMs,
+    required this.sampleRate,
+    this.mimeType = 'audio/wav',
+  });
+
+  final String path;
+  final int durationMs;
+  final int sampleRate;
+  final String mimeType;
+}
+
+class VoiceStorageInfo {
+  const VoiceStorageInfo({
+    required this.availableBytes,
+    required this.totalBytes,
+  });
+
+  const VoiceStorageInfo.unavailable()
+    : availableBytes = 0,
+      totalBytes = 0;
+
+  final int availableBytes;
+  final int totalBytes;
+
+  bool get available => totalBytes > 0;
+
+  factory VoiceStorageInfo.fromMap(Map<String, dynamic> map) {
+    final available = (map['availableBytes'] as num?)?.toInt() ?? 0;
+    final total = (map['totalBytes'] as num?)?.toInt() ?? 0;
+    if (total <= 0) return const VoiceStorageInfo.unavailable();
+    return VoiceStorageInfo(availableBytes: available, totalBytes: total);
+  }
 }
 
 class VoiceSpeechErrorEvent extends VoicePlatformEvent {
@@ -204,6 +344,15 @@ class VoicePlatformException implements Exception {
 
   @override
   String toString() => message;
+}
+
+/// Optional native controls added by the local pipeline. Kept as a separate
+/// interface so existing VoicePlatform fakes keep implementing the base
+/// contract without changes.
+abstract interface class LocalVoicePlatformControls {
+  Future<void> setStage(String stage);
+
+  Future<VoiceStorageInfo> storageInfo();
 }
 
 abstract interface class VoicePlatform {
@@ -259,7 +408,8 @@ abstract interface class VoicePlatform {
   Future<void> openSystemSetting(String setting);
 }
 
-class MethodChannelVoicePlatform implements VoicePlatform {
+class MethodChannelVoicePlatform
+    implements VoicePlatform, LocalVoicePlatformControls {
   MethodChannelVoicePlatform({
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
@@ -385,6 +535,29 @@ class MethodChannelVoicePlatform implements VoicePlatform {
   }
 
   @override
+  Future<void> setStage(String stage) async {
+    try {
+      await _invokeBool('setStage', {'stage': stage});
+    } on VoicePlatformException {
+      // Stage hints are best-effort mirroring; native state events remain
+      // authoritative.
+    }
+  }
+
+  @override
+  Future<VoiceStorageInfo> storageInfo() async {
+    try {
+      final map = await _invokeMap('storageInfo');
+      return VoiceStorageInfo.fromMap(map);
+    } on VoicePlatformException catch (error) {
+      if (error.code == 'missing_plugin') {
+        return const VoiceStorageInfo.unavailable();
+      }
+      return const VoiceStorageInfo.unavailable();
+    }
+  }
+
+  @override
   Future<DeviceAppInfo> openApplication(String appName) async {
     final map = await _invokeMap('openApplication', {'appName': appName});
     return DeviceAppInfo.fromMap(map);
@@ -483,12 +656,19 @@ class MethodChannelVoicePlatform implements VoicePlatform {
     return switch (map['type']?.toString()) {
       'state' => VoiceStateEvent(
         state: parseVoiceRuntimeState(map['state']),
+        pipelineState: _parsePipelineStateField(map['state']),
         continuous: map['continuous'] == true,
         profileId: map['profileId']?.toString(),
         keyword: map['keyword']?.toString(),
         message: map['message']?.toString(),
       ),
       'status' => VoiceSnapshotEvent(VoicePlatformSnapshot.fromMap(map)),
+      'audioCaptured' => VoiceAudioCapturedEvent(
+        path: map['path']?.toString() ?? '',
+        durationMs: (map['durationMs'] as num?)?.toInt() ?? 0,
+        sampleRate: (map['sampleRate'] as num?)?.toInt() ?? 16000,
+        mimeType: map['mimeType']?.toString() ?? 'audio/wav',
+      ),
       'wake' => WakeWordDetectedEvent(
         profileId: map['profileId']?.toString(),
         keyword: map['keyword']?.toString(),
@@ -509,6 +689,15 @@ class MethodChannelVoicePlatform implements VoicePlatform {
       'playback' => VoicePlaybackEvent(map['status']?.toString() ?? ''),
       _ => null,
     };
+  }
+
+  LocalPipelineState? _parsePipelineStateField(Object? raw) {
+    if (raw == null) return null;
+    final value = raw.toString();
+    if (value == 'off' || value == 'starting' || value == 'capturing') {
+      return null;
+    }
+    return parseLocalPipelineState(value);
   }
 }
 

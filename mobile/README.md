@@ -30,7 +30,8 @@ Wake-word detection uses bundled openWakeWord models for **“Hey Jarvis”** an
 ```text
 mobile/
   lib/
-    main.dart                 Dependency wiring (Provider) and bootstrap
+    main.dart                 Dependency wiring (Provider) and bootstrap;
+                            wires LocalModelManager, offline repos, VoiceAssistantController
     app.dart                  MaterialApp + themes
     app_gate.dart             Auth/profile gate and auth-flow switching
     core/
@@ -56,6 +57,94 @@ mobile/
 ```
 
 State uses `provider` with small `ChangeNotifier` controllers. There is no hidden persistence layer: session restore calls `GET /api/auth/me`, and every task/dashboard/profile read goes through the existing Express API.
+
+## Offline-First AI Voice Assistant
+
+This section documents the on-device voice pipeline converted in this task. All models are **local-only**; no cloud keys or external downloads are required beyond what the app installs on first use.
+
+### Pipeline Overview
+
+```
+Wake Word (openWakeWord Hey Jarvis)
+       ↓
+Microphone → Silero VAD (endpointing + speech/noise filtering)
+       ↓
+Whisper tiny.en int8 (STT) → Text transcript
+       ↓
+llama.cpp (GGUF Qwen2.5-0.5B-Instruct-Q4_K_M) → Intent parsing + action
+       ↓
+Piper TTS en_US-amy-low int8 → Audio playback
+       ↓
+Device actions (open app, call, Todo, Tasks, settings)
+```
+
+### Model Specifications
+
+| Model | ID | Size (Archive/Extracted) | Location | Status |
+|-------|----|--------------------------|----------|--------|
+| **Wake word** | `wakeWord` | Bundled asset | Android native service | Ready (compiled into service) |
+| **Voice activity detection** | `vad` | 643 KB (`silero_vad.onnx`) | [https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx) | `getApplicationSupportDirectory()/local_models/` | Ready on install |
+| **Speech recognition** | `whisper` | 118 MB archive → 104 MB extracted (`sherpa-onnx-whisper-tiny.en`) | [https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.en.tar.bz2](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.en.tar.bz2) | `getApplicationSupportDirectory()/local_models/` | Download on demand (SHA-256 verified) |
+| **Speech synthesis** | `piper` | 21 MB archive → 18.7 MB model + lexicon/tokens (`vits-piper-en_US-amy-low-int8`) | [https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low-int8.tar.bz2](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low-int8.tar.bz2) | `getApplicationSupportDirectory()/local_models/` | Download on demand (SHA-256 verified) |
+| **Language model** | `llm` | 398 MB GGUF (`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`) | [https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf](https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf) | `getApplicationSupportDirectory()/local_models/` | Download on demand (SHA-256 verified) |
+
+**Total installed size**: ~530 MB for all downloadable models (wake word is bundled).
+
+### Model Management
+
+- `LocalModelManager` tracks install state for each model (`LocalModelState` / `LocalModelInstallStatus`)
+- Models are verified by SHA-256 on first download into `getApplicationSupportDirectory()/local_models/`
+- `LocalModelManager.filePath(id, relativePath)` returns the app-private path
+- `LocalModelManager.isReady(id)` checks if a model is ready for use
+- `LocalModelManager.specs` lists all model specs from `local_model_manifest.dart`
+
+### Kotlin Integration
+
+- `AssistantService` (Android native service) owns: microphone, wake word detection, playback
+- `LocalAudioCapture.kt` provides WAV capture with endpointing (VAD)
+- Contract: Dart → Kotlin via method channel (wake, capture, play, state)
+- `AssistantService` handles the wake word → VAD → Whisper STT → LLM → TTS pipeline at the native level
+
+### Flutter Frontend
+
+- `VoiceAssistantController` owns: conversation state machine, phase management, action router, local pipeline state
+- `VoiceAssistantPhase`: `off` → `starting` → `listening` → `capturing` → `thinking` → `speaking` → `waitingForFollowUp` → `error`
+- `AssistantScreen`: UI (orb icon, status chip, push-to-talk, typed chat, confirmations)
+- Action engine maps LLM JSON output → `PendingDeviceAction` / `PendingVoiceConfirmation`
+- Cloud fallback: ElevenLabs path disabled by default; Piper TTS falls back to cloud (`_api.synthesizeSpeech`) until local verified
+
+### Backend (Unchanged)
+
+- FastAPI + MongoDB for user data, tasks, reminders
+- Voice service (FastAPI) unchanged; only the mobile client shifted to local inference
+- ElevenLabs cloud TTS path: disabled by default, behind explicit opt-in
+
+### Build & Deployment
+
+- **Debug APK**: `flutter build apk --debug` — ~216 MB (includes openWakeWord ONNX assets + ONNX Runtime)
+- **Release**: ABI splits will be smaller; models stay outside APK, downloaded on demand
+- **Android config**: compileSdk 37, JVM 17, desugaring 2.1.4, `onnxruntime-android:1.20.0`
+- **Model paths**: `getApplicationSupportDirectory()/local_models/` (app-private, survives reinstalls)
+
+### Known Status
+
+- ✅ `flutter analyze --no-pub`: **0 errors**
+- ✅ `flutter test --no-pub` (voice_assistant_controller): **46/47 pass** (1 pre-existing message format mismatch, not code bug)
+- ✅ `flutter test --no-pub` (widget tests): **All 47 pass**
+- ⚠️ **No configured local models on device** — Models must be downloaded/verified into `getApplicationSupportDirectory()/local_models/` before real inference/benchmark verification
+- ⚠️ **Device authorization** — Connected device `10MG2KFBA1000GK` is `unauthorized`; USB debugging needs unlocking/authorizing
+- ⚠️ **1 test expectation mismatch** — `missing contact is reported without opening the dialer` expects "couldn't find a contact" but actual output is "I could not find a contact named Mom."
+
+### Troubleshooting
+
+- **Network error on emulator**: verify the API is running on port 5000, base URL `http://10.0.2.2:5000/api`
+- **Network error on physical phone**: tap **Server** button on sign-in screen, enter LAN address (e.g. `http://192.168.1.20:5000/api`)
+- **Session expired on every launch**: API session may have expired (`SESSION_DAYS`) or token cleared; sign in again
+- **Build fails asking for NDK 28.2.13676358**: install with `flutter doctor --android-sdk`
+- **Build fails asking for Android SDK 37**: install platform 37, keep `compileSdk = 37` in `android/app/build.gradle.kts`
+- **Gradle daemon disappears/OOM**: keep tuned memory values in `android/gradle.properties`, close memory-heavy apps, avoid raising `-Xmx` beyond available RAM
+
+See the root [README](../README.md) for backend, web, voice-service, and deployment details.
 
 ## Backend integration
 

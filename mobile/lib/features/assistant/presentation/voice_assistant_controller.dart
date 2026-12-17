@@ -677,7 +677,7 @@ class VoiceAssistantController extends ChangeNotifier {
     _deviceConfirmation = PendingDeviceConfirmation(
       kind: DeviceConfirmationKind.call,
       title: 'Confirm call',
-      description: 'Open the dialer for ${contact.name} at ${contact.number}?',
+      description: 'Call ${contact.name} at ${contact.number}?',
       name: contact.name,
       phoneNumber: contact.number,
     );
@@ -701,8 +701,10 @@ class VoiceAssistantController extends ChangeNotifier {
 
   /// Runs a confirmed call or uninstall request through the native layer.
   ///
-  /// Calls open the system dialer with the number filled in, and uninstalls
-  /// open Android's own confirmation screen; neither happens silently.
+  /// Calls request the phone permission and place the call through the system
+  /// dialer (falling back to a pre-filled dialer if permission is denied).
+  /// Uninstalls open Android's own confirmation screen; neither happens
+  /// silently.
   Future<void> confirmDeviceConfirmation() async {
     final pending = _deviceConfirmation;
     if (pending == null || _sending) return;
@@ -724,10 +726,16 @@ class VoiceAssistantController extends ChangeNotifier {
 
     try {
       if (pending.kind == DeviceConfirmationKind.call) {
+        final canCall = await _permissions.ensurePhoneCall();
+        if (_isStale(generation)) return;
         await _platform.dialNumber(pending.phoneNumber ?? '');
         if (_isStale(generation)) return;
+        final name = pending.name ?? 'that contact';
         await _deliverDeviceReply(
-          'Opening the dialer for ${pending.name ?? 'that contact'}.',
+          canCall
+              ? 'Calling $name.'
+              : 'Opening the dialer for $name. Allow phone permission to '
+                    'place calls directly.',
           generation,
         );
       } else {
@@ -1175,13 +1183,14 @@ class VoiceAssistantController extends ChangeNotifier {
       if (_isStale(generation)) return;
 
       final service = _localLlm ??= LocalLlmService();
-      final response = await service.generate(
+      final rawResponse = await service.generate(
         modelPath: manager.filePath(LocalModelId.llm, llmModelFileName),
         systemPrompt: _localSystemPrompt(DateTime.now()),
         history: history,
         userText: transcript,
       );
       if (_isStale(generation)) return;
+      final response = _applyTranscriptIntent(transcript, rawResponse);
 
       if (response.action != null) {
         final action = PendingDeviceAction(
@@ -1236,6 +1245,47 @@ class VoiceAssistantController extends ChangeNotifier {
     }
   }
 
+  /// Corrects a small model's misrouting for explicit call requests.
+  ///
+  /// The GGUF model sometimes chooses `open_application` with app_name "Phone"
+  /// (which can fuzzy-match an unrelated app such as PhonePe) or drops the
+  /// action entirely even though the transcript clearly says "call <name>".
+  LocalLlmResponse _applyTranscriptIntent(
+    String transcript,
+    LocalLlmResponse response,
+  ) {
+    final callTarget = _callTargetFromTranscript(transcript);
+    if (callTarget == null) return response;
+    final existing =
+        (response.arguments['contact_name'] ?? '').toString().trim();
+    if (response.action == 'initiate_call' && existing.isNotEmpty) {
+      return response;
+    }
+    final contactName = existing.isNotEmpty ? existing : callTarget;
+    return LocalLlmResponse(
+      reply: 'Calling $contactName.',
+      action: 'initiate_call',
+      arguments: {'contact_name': contactName},
+    );
+  }
+
+  String? _callTargetFromTranscript(String transcript) {
+    final match = RegExp(
+      r'^(?:(?:hey|ok|okay)\s+\w+[,\s]+)?'
+      r'(?:(?:please|can you|could you|would you)\s+)*'
+      r'(?:call|dial|ring|phone)\s+(?:up\s+)?(.+)$',
+      caseSensitive: false,
+    ).firstMatch(transcript.trim());
+    if (match == null) return null;
+    var name = match
+        .group(1)!
+        .trim()
+        .replaceFirst(RegExp(r'\s+(?:please|now)$', caseSensitive: false), '')
+        .trim();
+    name = name.replaceAll(RegExp(r'''^[\s"'.,!?]+|[\s"'.,!?]+$'''), '');
+    return name.isEmpty ? null : name;
+  }
+
   String _localSystemPrompt(DateTime now) {
     final timezone = _timezone ?? 'UTC';
     final date =
@@ -1260,8 +1310,11 @@ class VoiceAssistantController extends ChangeNotifier {
         'one of: settings, wifi, bluetooth, location, sound, display, '
         'battery, data_usage, airplane_mode, nfc, device_info, security, '
         'accessibility, apps, notifications, date_time, language, storage.\n'
-        '- To dial/call someone, use action="initiate_call" and put the '
-        'person name in contact_name. To look up someone, use '
+        '- When the user says call/dial/ring someone, ALWAYS use '
+        'action="initiate_call", put the person name in contact_name, and '
+        'leave app_name and setting empty. Never use open_application for a '
+        'call, and never put Phone, PhonePe, or any app name in app_name for '
+        'a call. To look up someone without calling, use '
         'action="find_contact".\n'
         '- Creating tasks, reminders, alarms, to-do lists, sending messages, '
         'and editing data is unavailable offline. Never claim you set an '
@@ -1273,6 +1326,8 @@ class VoiceAssistantController extends ChangeNotifier {
         'Examples:\n'
         'User: Open YouTube\n'
         'Assistant: {"reply":"Opening YouTube.","action":"open_application","app_name":"YouTube","setting":"","contact_name":""}\n'
+        'User: Call Steven\n'
+        'Assistant: {"reply":"Calling Steven.","action":"initiate_call","app_name":"","setting":"","contact_name":"Steven"}\n'
         'User: Call Steven Jones\n'
         'Assistant: {"reply":"Calling Steven Jones.","action":"initiate_call","app_name":"","setting":"","contact_name":"Steven Jones"}\n'
         'User: Open Wi-Fi settings\n'
@@ -1498,14 +1553,12 @@ class VoiceAssistantController extends ChangeNotifier {
         _deviceConfirmation = PendingDeviceConfirmation(
           kind: DeviceConfirmationKind.call,
           title: 'Confirm call',
-          description:
-              'Open the dialer for ${contact.name} at ${contact.number}?',
+          description: 'Call ${contact.name} at ${contact.number}?',
           name: contact.name,
           phoneNumber: contact.number,
         );
         await _deliverDeviceReply(
-          'I found ${contact.name} at ${contact.number}. Should I open the '
-              'dialer?',
+          'I found ${contact.name} at ${contact.number}. Should I call?',
           generation,
           language: language,
         );

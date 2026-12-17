@@ -233,9 +233,9 @@ internal object DeviceActions {
     }
 
     /**
-     * Opens the dialer with the number pre-filled. The user still taps the
-     * call button, so the app never needs the privileged CALL_PHONE permission
-     * and never places a call on its own.
+     * Places the call through the system dialer when CALL_PHONE has been
+     * granted, and otherwise opens the dialer with the number pre-filled so
+     * the user can press call themselves.
      */
     fun dialNumber(context: Context, rawNumber: String): Map<String, Any?> {
         val number = rawNumber.trim()
@@ -249,14 +249,27 @@ internal object DeviceActions {
                 "That phone number doesn't look valid.",
             )
         }
-        val intent = Intent(
-            Intent.ACTION_DIAL,
-            Uri.fromParts("tel", number, null),
-        ).apply {
+        val uri = Uri.fromParts("tel", number, null)
+        val canPlaceCall = context.checkSelfPermission(Manifest.permission.CALL_PHONE) ==
+            PackageManager.PERMISSION_GRANTED
+        if (canPlaceCall) {
+            val callIntent = Intent(Intent.ACTION_CALL, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                context.startActivity(callIntent)
+                return mapOf("ok" to true, "placed" to true)
+            } catch (_: SecurityException) {
+                // Fall back to the dialer if the permission was revoked.
+            } catch (_: ActivityNotFoundException) {
+                // Fall back to the dialer if ACTION_CALL is unavailable.
+            }
+        }
+        val dialIntent = Intent(Intent.ACTION_DIAL, uri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         try {
-            context.startActivity(intent)
+            context.startActivity(dialIntent)
         } catch (_: ActivityNotFoundException) {
             throw DeviceActionException(
                 "dialer_unavailable",
@@ -268,7 +281,7 @@ internal object DeviceActions {
                 "Android did not allow opening the dialer.",
             )
         }
-        return mapOf("ok" to true)
+        return mapOf("ok" to true, "placed" to false)
     }
 
     fun openSystemSetting(context: Context, rawSetting: String): Map<String, Any?> {

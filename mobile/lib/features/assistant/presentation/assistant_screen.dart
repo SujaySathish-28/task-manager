@@ -814,7 +814,7 @@ class _DeviceConfirmationCard extends StatelessWidget {
                   onPressed: controller.busy
                       ? null
                       : () => controller.confirmDeviceConfirmation(),
-                  child: Text(isCall ? 'Open dialer' : 'Continue'),
+                  child: Text(isCall ? 'Call' : 'Continue'),
                 ),
               ),
               const SizedBox(width: 10),

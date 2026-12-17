@@ -129,7 +129,8 @@ class LocalLlmService {
 
           // Small models occasionally pick the wrong enum value and slip the
           // intent into another field (for example setting="call" with a
-          // contact name). Normalise recoverable responses before acting.
+          // contact name, or action="open_application" with app_name="Phone"
+          // for a call request). Normalise recoverable responses before acting.
           if (actionRaw == 'open_system_setting' &&
               !_allowedSettings.contains(setting)) {
             if (contactName.isNotEmpty) {
@@ -142,17 +143,22 @@ class LocalLlmService {
               actionRaw = 'none';
             }
           }
+          if (actionRaw == 'call' ||
+              actionRaw == 'dial' ||
+              actionRaw == 'phone_call') {
+            actionRaw = 'initiate_call';
+          }
+          if (actionRaw == 'open_application' && contactName.isNotEmpty) {
+            // A contact name means the model intended a call, not an app launch.
+            actionRaw = 'initiate_call';
+            appName = '';
+          }
           if ((actionRaw == 'find_contact' ||
                   actionRaw == 'initiate_call') &&
               contactName.isEmpty &&
               appName.isNotEmpty) {
             contactName = appName;
             appName = '';
-          }
-          if (actionRaw == 'open_application' &&
-              appName.isEmpty &&
-              contactName.isNotEmpty) {
-            appName = contactName;
           }
           final knownAction =
               actionRaw.isEmpty || _allowedActions.contains(actionRaw);

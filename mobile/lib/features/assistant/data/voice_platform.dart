@@ -705,6 +705,7 @@ abstract interface class VoicePermissions {
   Future<bool> ensureMicrophone();
   Future<bool> microphoneGranted();
   Future<bool> ensureContacts();
+  Future<bool> ensurePhoneCall();
   Future<bool> ensureNotifications();
   Future<bool> openSettings();
 }
@@ -735,6 +736,16 @@ class PermissionHandlerVoicePermissions implements VoicePermissions {
     try {
       final status = await Permission.contacts.request();
       return status.isGranted || status.isLimited;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> ensurePhoneCall() async {
+    try {
+      final status = await Permission.phone.request();
+      return status.isGranted;
     } catch (_) {
       return false;
     }

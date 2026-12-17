@@ -250,8 +250,10 @@ class FakeVoiceApi implements VoiceApi {
 class FakeVoicePermissions implements VoicePermissions {
   bool granted = true;
   bool contactsGranted = true;
+  bool callGranted = true;
   int microphoneRequests = 0;
   int contactRequests = 0;
+  int callRequests = 0;
 
   @override
   Future<bool> ensureMicrophone() async {
@@ -266,6 +268,12 @@ class FakeVoicePermissions implements VoicePermissions {
   Future<bool> ensureContacts() async {
     contactRequests++;
     return contactsGranted;
+  }
+
+  @override
+  Future<bool> ensurePhoneCall() async {
+    callRequests++;
+    return callGranted;
   }
 
   @override
@@ -616,14 +624,15 @@ void main() {
         expect(controller.deviceConfirmation?.phoneNumber, '+91 98765 43210');
         expect(
           controller.turns.last.text,
-          contains('Should I open the dialer?'),
+          contains('Should I call?'),
         );
 
         await controller.confirmDeviceConfirmation();
 
+        expect(permissions.callRequests, 1);
         expect(platform.dialedNumbers, ['+91 98765 43210']);
         expect(controller.deviceConfirmation, isNull);
-        expect(controller.turns.last.text, 'Opening the dialer for Mom.');
+        expect(controller.turns.last.text, 'Calling Mom.');
       },
     );
 

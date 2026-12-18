@@ -30,7 +30,6 @@ class OfflineReminderRepository extends ChangeNotifier
   final OfflineStore _store;
   final OfflineSyncService _sync;
   int _sequence = 0;
-  bool _lastWriteQueued = false;
 
   @override
   int get pendingSyncCount {
@@ -144,25 +143,18 @@ class OfflineReminderRepository extends ChangeNotifier
   Future<ReminderItem> createReminder(ReminderDraft draft) async {
     try {
       final item = await _remote.createReminder(draft);
-      _lastWriteQueued = false;
       _sync.markOnline();
       await _store.update((data) {
         final section = offlineSection(data, _key);
         final items = offlineSectionItems(section).toList();
         items.removeWhere((entry) => entry['id'] == item.id);
         items.add(_reminderToCache(item, OfflineSyncStatus.synced));
-        final queue = offlineSectionQueue(section).toList();
-        queue.add(
-          OfflineQueueEntry(
-            id: _nextLocalId('queue'),
-            entity: 'reminder',
-            operation: 'create',
-            localId: item.id,
-            payload: draft.toJson(),
-            createdAt: DateTime.now(),
-          ),
+        saveOfflineSection(
+          data,
+          _key,
+          items,
+          offlineSectionQueue(section),
         );
-        saveOfflineSection(data, _key, items, queue);
       });
       await _refreshCounts();
       return item;
@@ -182,12 +174,12 @@ class OfflineReminderRepository extends ChangeNotifier
       notes: draft.notes.trim(),
       remindAt: draft.remindAt,
       completed: false,
+      taskId: draft.taskId,
       recurrenceType: draft.recurrenceType,
       recurrenceInterval: draft.recurrenceInterval,
       createdAt: now,
       updatedAt: now,
     );
-    _lastWriteQueued = true;
     await _store.update((data) {
       final section = offlineSection(data, _key);
       final items = offlineSectionItems(section).toList();
@@ -213,19 +205,16 @@ class OfflineReminderRepository extends ChangeNotifier
   Future<ReminderItem> updateReminder(String id, Map<String, dynamic> changes) async {
     final data = await _store.read();
     final section = offlineSection(data, _key);
-    final existing = offlineSectionItems(section)
-        .where((entry) => entry['id'] == id)
-        .cast<Map<String, dynamic>>()
-        .firstWhere((entry) => true);
+    final existing = _findEntry(offlineSectionItems(section), id);
     final localOnly =
         _isLocalId(id) ||
-        existing == null ||
-        OfflineSyncStatus.parse(existing['syncStatus']) != OfflineSyncStatus.synced;
+        (existing != null &&
+            OfflineSyncStatus.parse(existing['syncStatus']) !=
+                OfflineSyncStatus.synced);
 
     if (!localOnly) {
       try {
         final item = await _remote.updateReminder(id, changes);
-        _lastWriteQueued = false;
         _sync.markOnline();
         await _store.update((data) {
           final section = offlineSection(data, _key);
@@ -255,7 +244,6 @@ class OfflineReminderRepository extends ChangeNotifier
     String id,
     Map<String, dynamic> changes,
   ) async {
-    _lastWriteQueued = true;
     late ReminderItem updated;
     await _store.update((data) {
       final section = offlineSection(data, _key);
@@ -287,7 +275,7 @@ class OfflineReminderRepository extends ChangeNotifier
         );
         if (updateIndex >= 0) {
           final merged = Map<String, dynamic>.from(queue[updateIndex].payload)
-            ..addAll(changes);
+            ..addAll(_reminderChangesPayload(updated));
           queue[updateIndex] = queue[updateIndex].copyWith(payload: merged);
         } else if (!_isLocalId(id)) {
           queue.add(
@@ -312,34 +300,59 @@ class OfflineReminderRepository extends ChangeNotifier
     'title': item.title,
     'notes': item.notes,
     'remindAt': item.remindAt.toUtc().toIso8601String(),
-    'recurrence': {'type': item.recurrenceType, 'interval': item.recurrenceInterval},
+    'taskId': item.taskId,
+    'completed': item.completed,
+    'recurrence': {
+      'type': item.recurrenceType,
+      'interval': item.recurrenceInterval,
+    },
   };
 
   ReminderItem _applyReminderChanges(ReminderItem current, Map<String, dynamic> changes) {
+    var recurrenceType = current.recurrenceType;
+    var recurrenceInterval = current.recurrenceInterval;
+    final recurrence = changes['recurrence'];
+    if (recurrence is Map) {
+      final type = recurrence['type']?.toString();
+      if (type != null && type.isNotEmpty) recurrenceType = type;
+      final interval = (recurrence['interval'] as num?)?.toInt();
+      if (interval != null && interval > 0) recurrenceInterval = interval;
+    }
+    if (changes.containsKey('recurrenceType')) {
+      final type = changes['recurrenceType']?.toString();
+      if (type != null && type.isNotEmpty) recurrenceType = type;
+    }
+    if (changes.containsKey('recurrenceInterval')) {
+      final interval = (changes['recurrenceInterval'] as num?)?.toInt();
+      if (interval != null && interval > 0) recurrenceInterval = interval;
+    }
+    final title = changes.containsKey('title')
+        ? changes['title'].toString().trim()
+        : current.title;
+    final remindAt = changes.containsKey('remindAt')
+        ? DateTime.tryParse(changes['remindAt'].toString())?.toLocal()
+        : null;
+    final taskId = changes.containsKey('taskId')
+        ? (changes['taskId'] == null || changes['taskId'].toString().isEmpty
+            ? null
+            : changes['taskId'].toString())
+        : current.taskId;
     return ReminderItem(
       id: current.id,
-      title: changes.containsKey('title')
-          ? changes['title'].toString().trim().isNotEmpty
-              ? changes['title'].toString().trim()
-              : current.title
-          : current.title,
+      title: title.isEmpty ? current.title : title,
       notes: changes.containsKey('notes')
-          ? changes['notes'].toString().trim().isNotEmpty
-              ? changes['notes'].toString().trim()
-              : current.notes
+          ? changes['notes'].toString().trim()
           : current.notes,
-      remindAt: changes.containsKey('remindAt')
-          ? DateTime.tryParse(changes['remindAt'].toString()) ?? current.remindAt
-          : current.remindAt,
+      remindAt: remindAt ?? current.remindAt,
       completed: changes.containsKey('completed')
           ? changes['completed'] as bool? ?? current.completed
           : current.completed,
-      recurrenceType: changes.containsKey('recurrenceType')
-          ? changes['recurrenceType'].toString() ?? current.recurrenceType
-          : current.recurrenceType,
-      recurrenceInterval: changes.containsKey('recurrenceInterval')
-          ? (changes['recurrenceInterval'] as num?)?.toInt() ?? current.recurrenceInterval
-          : current.recurrenceInterval,
+      completedAt: changes.containsKey('completed')
+          ? (changes['completed'] == true ? DateTime.now() : null)
+          : current.completedAt,
+      recurrenceType: recurrenceType,
+      recurrenceInterval: recurrenceInterval,
+      taskId: taskId,
       createdAt: current.createdAt,
       updatedAt: DateTime.now(),
     );
@@ -349,31 +362,25 @@ class OfflineReminderRepository extends ChangeNotifier
   Future<void> deleteReminder(String id) async {
     final data = await _store.read();
     final section = offlineSection(data, _key);
-    final existing = offlineSectionItems(section)
-        .where((entry) => entry['id'] == id)
-        .cast<Map<String, dynamic>>()
-        .firstWhere((entry) => true);
-    final localOnly = _isLocalId(id) ||
-        existing == null ||
-        OfflineSyncStatus.parse(existing['syncStatus']) != OfflineSyncStatus.synced;
+    final existing = _findEntry(offlineSectionItems(section), id);
+    final localOnly =
+        _isLocalId(id) ||
+        (existing != null &&
+            OfflineSyncStatus.parse(existing['syncStatus']) !=
+                OfflineSyncStatus.synced);
 
     if (!localOnly) {
       try {
         await _remote.deleteReminder(id);
-        _lastWriteQueued = false;
         _sync.markOnline();
         await _store.update((data) {
           final section = offlineSection(data, _key);
-          final items = offlineSectionItems(section).where((entry) => entry['id'] != id).toList();
-          var queue = offlineSectionQueue(section).where((entry) => entry.localId != id).toList();
-          if (!_isLocalId(id) && existing != null) {
-            queue = queue
-                .where(
-                  (entry) =>
-                      !(entry.localId == id && entry.operation != 'delete'),
-                )
-                .toList();
-          }
+          final items = offlineSectionItems(section)
+              .where((entry) => entry['id'] != id)
+              .toList();
+          final queue = offlineSectionQueue(section)
+              .where((entry) => entry.localId != id)
+              .toList();
           saveOfflineSection(data, _key, items, queue);
         });
         await _refreshCounts();
@@ -382,31 +389,28 @@ class OfflineReminderRepository extends ChangeNotifier
         if (!error.isNetworkError && error.statusCode != 503) rethrow;
         _sync.markOffline(error.message);
       }
-    } else {
-      _lastWriteQueued = true;
     }
 
     await _store.update((data) {
       final section = offlineSection(data, _key);
-      final items = offlineSectionItems(section).where((entry) => entry['id'] != id).toList();
-      var queue = offlineSectionQueue(section).where((entry) => !(entry.localId == id && entry.operation != 'delete')).toList();
-      if (!_isLocalId(id) && existing != null) {
-        queue = queue
-            .where(
-              (entry) => !(entry.localId == id && entry.operation == 'delete'),
-            )
-            .toList();
+      final items = offlineSectionItems(section)
+          .where((entry) => entry['id'] != id)
+          .toList();
+      var queue = offlineSectionQueue(section)
+          .where((entry) => entry.localId != id)
+          .toList();
+      if (!_isLocalId(id)) {
+        queue.add(
+          OfflineQueueEntry(
+            id: _nextLocalId('queue'),
+            entity: 'reminder',
+            operation: 'delete',
+            localId: id,
+            payload: const <String, dynamic>{},
+            createdAt: DateTime.now(),
+          ),
+        );
       }
-      queue.add(
-        OfflineQueueEntry(
-          id: _nextLocalId('queue'),
-          entity: 'reminder',
-          operation: 'delete',
-          localId: id,
-          payload: const <String, dynamic>{},
-          createdAt: DateTime.now(),
-        ),
-      );
       saveOfflineSection(data, _key, items, queue);
     });
     await _refreshCounts();
@@ -422,7 +426,17 @@ class OfflineReminderRepository extends ChangeNotifier
       try {
         if (entry.operation == 'create') {
           final local = _reminderFromPayload(entry.payload);
+          final snapshot = await _store.read();
+          final cached = _findEntry(
+            offlineSectionItems(offlineSection(snapshot, _key)),
+            entry.localId,
+          );
+          final wasCompleted = cached?['completed'] == true;
           final remote = await _remote.createReminder(local);
+          final needsCompletionSync = wasCompleted && !remote.completed;
+          final stored = needsCompletionSync
+              ? _reminderWithCompleted(remote, completed: true)
+              : remote;
           await _store.update((data) {
             final section = offlineSection(data, _key);
             final items = offlineSectionItems(section).toList();
@@ -430,17 +444,53 @@ class OfflineReminderRepository extends ChangeNotifier
               (item) => item['id'] == entry.localId,
             );
             if (index >= 0) {
-              items[index] = _reminderToCache(remote, OfflineSyncStatus.synced);
+              items[index] = _reminderToCache(
+                stored,
+                needsCompletionSync
+                    ? OfflineSyncStatus.pending
+                    : OfflineSyncStatus.synced,
+              );
             } else {
-              items.add(_reminderToCache(remote, OfflineSyncStatus.synced));
+              items.add(
+                _reminderToCache(
+                  stored,
+                  needsCompletionSync
+                      ? OfflineSyncStatus.pending
+                      : OfflineSyncStatus.synced,
+                ),
+              );
             }
             var remaining = offlineSectionQueue(section)
                 .where((queued) => queued.id != entry.id)
                 .toList();
             if (remote.id != entry.localId) {
-              remaining = rewriteOfflineQueueIds(remaining, entry.localId, remote.id);
+              remaining = rewriteOfflineQueueIds(
+                remaining,
+                entry.localId,
+                remote.id,
+              ).toList();
+            }
+            if (needsCompletionSync) {
+              remaining.add(
+                OfflineQueueEntry(
+                  id: _nextLocalId('queue'),
+                  entity: 'reminder',
+                  operation: 'update',
+                  localId: remote.id,
+                  payload: const {'completed': true},
+                  createdAt: DateTime.now(),
+                ),
+              );
             }
             saveOfflineSection(data, _key, items, remaining);
+            if (remote.id != entry.localId) {
+              rewriteOfflineStoreIds(
+                data,
+                entry.localId,
+                remote.id,
+                exceptKey: _key,
+              );
+            }
           });
         } else if (entry.operation == 'update') {
           final remote = await _remote.updateReminder(entry.localId, entry.payload);
@@ -510,13 +560,39 @@ class OfflineReminderRepository extends ChangeNotifier
   }
 
   ReminderDraft _reminderFromPayload(Map<String, dynamic> payload) {
+    final recurrence = payload['recurrence'] is Map
+        ? Map<String, dynamic>.from(payload['recurrence'] as Map)
+        : const <String, dynamic>{};
+    final rawTaskId = payload['taskId'];
     return ReminderDraft(
       title: payload['title']?.toString() ?? '',
       notes: payload['notes']?.toString() ?? '',
-      remindAt: DateTime.tryParse(payload['remindAt']?.toString() ?? '') ?? DateTime.now(),
-      taskId: payload['taskId'],
-      recurrenceType: payload['recurrence']?['type']?.toString() ?? 'none',
-      recurrenceInterval: (payload['recurrence']?['interval'] as num?)?.toInt() ?? 1,
+      remindAt: DateTime.tryParse(payload['remindAt']?.toString() ?? '') ??
+          DateTime.now(),
+      taskId: rawTaskId == null || rawTaskId.toString().isEmpty
+          ? null
+          : rawTaskId.toString(),
+      recurrenceType: recurrence['type']?.toString() ?? 'none',
+      recurrenceInterval: (recurrence['interval'] as num?)?.toInt() ?? 1,
+    );
+  }
+
+  ReminderItem _reminderWithCompleted(
+    ReminderItem item, {
+    required bool completed,
+  }) {
+    return ReminderItem(
+      id: item.id,
+      title: item.title,
+      notes: item.notes,
+      remindAt: item.remindAt,
+      completed: completed,
+      taskId: item.taskId,
+      completedAt: completed ? DateTime.now() : null,
+      recurrenceType: item.recurrenceType,
+      recurrenceInterval: item.recurrenceInterval,
+      createdAt: item.createdAt,
+      updatedAt: DateTime.now(),
     );
   }
 
@@ -524,16 +600,19 @@ class OfflineReminderRepository extends ChangeNotifier
     final recurrence = json['recurrence'] is Map
         ? Map<String, dynamic>.from(json['recurrence'] as Map)
         : const <String, dynamic>{};
+    final rawTaskId = json['taskId'];
     return ReminderItem(
       id: json['id']?.toString() ?? '',
       title: json['title']?.toString() ?? '',
       notes: json['notes']?.toString() ?? '',
       remindAt: DateTime.tryParse(json['remindAt']?.toString() ?? '')?.toLocal() ?? DateTime.now(),
       completed: json['completed'] as bool? ?? false,
-      taskId: json['taskId']?.toString() ?? '',
+      taskId: rawTaskId == null || rawTaskId.toString().isEmpty
+          ? null
+          : rawTaskId.toString(),
       completedAt: DateTime.tryParse(json['completedAt']?.toString() ?? '')?.toLocal(),
       recurrenceType: recurrence['type']?.toString() ?? 'none',
-      recurrenceInterval: (recurrence['interval'] ?? 0).toInt(),
+      recurrenceInterval: (recurrence['interval'] as num?)?.toInt() ?? 1,
       createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '')?.toLocal(),
       updatedAt: DateTime.tryParse(json['updatedAt']?.toString() ?? '')?.toLocal(),
     );
@@ -551,9 +630,21 @@ class OfflineReminderRepository extends ChangeNotifier
       'completed': item.completed,
       'taskId': item.taskId,
       'completedAt': item.completedAt?.toUtc().toIso8601String(),
+      'createdAt': item.createdAt?.toUtc().toIso8601String(),
+      'updatedAt': item.updatedAt?.toUtc().toIso8601String(),
       'syncStatus': status.storageValue,
       if (recurrence != null) 'recurrence': recurrence,
     };
+  }
+
+  Map<String, dynamic>? _findEntry(
+    List<Map<String, dynamic>> items,
+    String id,
+  ) {
+    for (final entry in items) {
+      if (entry['id']?.toString() == id) return entry;
+    }
+    return null;
   }
 
   String _nextLocalId(String prefix) {

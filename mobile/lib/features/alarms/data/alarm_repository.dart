@@ -29,7 +29,7 @@ class LocalAlarmRepository implements AlarmRepository {
     }
     next.sort((a, b) => (a.hour * 60 + a.minute).compareTo(b.hour * 60 + b.minute));
     await _notifications.saveAlarms(next);
-    await _notifications.scheduleAlarm(alarm);
+    await _notifications.scheduleAlarm(alarm, requestPermissions: true);
     return next;
   }
 

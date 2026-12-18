@@ -34,7 +34,11 @@ class ReminderController extends ChangeNotifier {
     try {
       _items = await _repository.fetchReminders();
       _loaded = true;
-      await _notifications.syncReminders(_items);
+      try {
+        await _notifications.syncReminders(_items);
+      } catch (_) {
+        // Reminder data stays available even if notification sync fails.
+      }
     } on ApiException catch (e) {
       _error = e.message;
     } catch (_) {
@@ -48,21 +52,39 @@ class ReminderController extends ChangeNotifier {
   Future<bool> create(ReminderDraft draft) async => _mutate(() async {
         final item = await _repository.createReminder(draft);
         _items = [..._items, item];
-        await _notifications.scheduleReminder(item);
+        await _scheduleReminder(item, requestPermissions: true);
       });
 
   Future<bool> update(String id, Map<String, dynamic> changes) async => _mutate(() async {
         final item = await _repository.updateReminder(id, changes);
         _items = _items.map((r) => r.id == id ? item : r).toList();
-        await _notifications.scheduleReminder(item);
+        await _scheduleReminder(item, requestPermissions: true);
       });
+
+  Future<void> _scheduleReminder(
+    ReminderItem item, {
+    bool requestPermissions = false,
+  }) async {
+    try {
+      await _notifications.scheduleReminder(
+        item,
+        requestPermissions: requestPermissions,
+      );
+    } catch (_) {
+      // Keep the reminder saved even when notification scheduling fails.
+    }
+  }
 
   Future<bool> toggleCompleted(ReminderItem item) => update(item.id, {'completed': !item.completed});
 
   Future<bool> delete(String id) async => _mutate(() async {
         await _repository.deleteReminder(id);
         _items = _items.where((r) => r.id != id).toList();
-        await _notifications.cancelReminder(id);
+        try {
+          await _notifications.cancelReminder(id);
+        } catch (_) {
+          // Best effort cancellation.
+        }
       });
 
   Future<bool> _mutate(Future<void> Function() action) async {

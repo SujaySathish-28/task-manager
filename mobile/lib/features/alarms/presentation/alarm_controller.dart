@@ -33,12 +33,22 @@ class AlarmController extends ChangeNotifier {
   }
 
   Future<void> save(AlarmItem alarm) async {
-    _items = await _repository.saveAlarm(alarm);
+    _error = null;
+    try {
+      _items = await _repository.saveAlarm(alarm);
+    } catch (_) {
+      _error = 'Could not save alarm.';
+    }
     notifyListeners();
   }
 
   Future<void> delete(String id) async {
-    _items = await _repository.deleteAlarm(id);
+    _error = null;
+    try {
+      _items = await _repository.deleteAlarm(id);
+    } catch (_) {
+      _error = 'Could not delete alarm.';
+    }
     notifyListeners();
   }
 

@@ -284,18 +284,17 @@ class OfflineTaskRepository extends ChangeNotifier
   Future<TaskItem> updateTask(String id, Map<String, dynamic> changes) async {
     final data = await _store.read();
     final section = offlineSection(data, _key);
-    final existing = offlineSectionItems(section)
-        .where((entry) => entry['id'] == id)
-        .cast<Map<String, dynamic>>()
-        .firstWhere((entry) => true, orElse: () => null as Map<String, dynamic>);
+    final existing = _findEntry(offlineSectionItems(section), id);
     final localOnly =
         _isLocalId(id) ||
-        existing == null ||
-        existing['syncStatus'] != 'synced';
+        (existing != null &&
+            OfflineSyncStatus.parse(existing['syncStatus']) !=
+                OfflineSyncStatus.synced);
 
     if (!localOnly) {
       try {
         final task = await _remote.updateTask(id, changes);
+        _sync.markOnline();
         await _store.update((data) {
           final section = offlineSection(data, _key);
           final items = offlineSectionItems(section).toList();
@@ -324,23 +323,68 @@ class OfflineTaskRepository extends ChangeNotifier
     String id,
     Map<String, dynamic> changes,
   ) async {
-    final data = await _store.read();
-    final section = offlineSection(data, _key);
-    final items = offlineSectionItems(section).toList();
-    final index = items.indexWhere((entry) => entry['id'] == id);
-    if (index < 0) {
-      throw const ApiException('Task was not found on this device.');
-    }
-    final current = _taskFromCache(items[index]);
-    final updated = _applyTaskChanges(current, changes);
-    items[index] = {
-      ..._taskToCache(updated, OfflineSyncStatus.pending),
-      if (items[index]['syncError'] != null) 'syncError': null,
-    };
-    saveOfflineSection(data, _key, items, offlineSectionQueue(section));
+    late TaskItem updated;
+    await _store.update((data) {
+      final section = offlineSection(data, _key);
+      final items = offlineSectionItems(section).toList();
+      final index = items.indexWhere((entry) => entry['id'] == id);
+      if (index < 0) {
+        throw const ApiException('Task was not found on this device.');
+      }
+      final current = _taskFromCache(items[index]);
+      updated = _applyTaskChanges(current, changes);
+      items[index] = <String, dynamic>{
+        ..._taskToCache(updated, OfflineSyncStatus.pending),
+        if (items[index]['syncError'] != null) 'syncError': null,
+      };
+      var queue = offlineSectionQueue(section).toList();
+      final createIndex = queue.indexWhere(
+        (entry) =>
+            entry.entity == 'task' &&
+            entry.operation == 'create' &&
+            entry.localId == id,
+      );
+      if (createIndex >= 0) {
+        final merged = Map<String, dynamic>.from(queue[createIndex].payload)
+          ..addAll(_taskChangesPayload(updated));
+        queue[createIndex] = queue[createIndex].copyWith(payload: merged);
+      } else {
+        final updateIndex = queue.indexWhere(
+          (entry) =>
+              entry.entity == 'task' &&
+              entry.operation == 'update' &&
+              entry.localId == id,
+        );
+        if (updateIndex >= 0) {
+          final merged = Map<String, dynamic>.from(queue[updateIndex].payload)
+            ..addAll(_taskChangesPayload(updated));
+          queue[updateIndex] = queue[updateIndex].copyWith(payload: merged);
+        } else if (!_isLocalId(id)) {
+          queue.add(
+            OfflineQueueEntry(
+              id: _nextLocalId('queue'),
+              entity: 'task',
+              operation: 'update',
+              localId: id,
+              payload: Map<String, dynamic>.from(changes),
+              createdAt: DateTime.now(),
+            ),
+          );
+        }
+      }
+      saveOfflineSection(data, _key, items, queue);
+    });
     await _refreshCounts();
     return updated;
   }
+
+  Map<String, dynamic> _taskChangesPayload(TaskItem task) => {
+    'title': task.title,
+    'description': task.description,
+    'priority': task.priority.apiValue,
+    'status': task.status.apiValue,
+    'dueDateTime': task.dueDateTime?.toUtc().toIso8601String(),
+  };
 
   TaskItem _applyTaskChanges(TaskItem current, Map<String, dynamic> changes) {
     return TaskItem(
@@ -369,18 +413,17 @@ class OfflineTaskRepository extends ChangeNotifier
   Future<void> deleteTask(String id) async {
     final data = await _store.read();
     final section = offlineSection(data, _key);
-    final existing = offlineSectionItems(section)
-        .where((entry) => entry['id'] == id)
-        .cast<Map<String, dynamic>>()
-        .firstWhere((entry) => true, orElse: () => null as Map<String, dynamic>);
+    final existing = _findEntry(offlineSectionItems(section), id);
     final localOnly =
         _isLocalId(id) ||
-        existing == null ||
-        existing['syncStatus'] != 'synced';
+        (existing != null &&
+            OfflineSyncStatus.parse(existing['syncStatus']) !=
+                OfflineSyncStatus.synced);
 
     if (!localOnly) {
       try {
         await _remote.deleteTask(id);
+        _sync.markOnline();
         await _store.update((data) {
           final section = offlineSection(data, _key);
           final items = offlineSectionItems(section)
@@ -397,31 +440,41 @@ class OfflineTaskRepository extends ChangeNotifier
         if (!error.isNetworkError && error.statusCode != 503) rethrow;
         _sync.markOffline(error.message);
       }
-    } else {
-      await _store.update((data) {
-        final section = offlineSection(data, _key);
-        final items = offlineSectionItems(section)
-            .where((entry) => entry['id'] != id)
-            .toList();
-        var queue = offlineSectionQueue(section)
-            .where((entry) => entry.localId != id)
-            .toList();
-        if (!_isLocalId(id)) {
-          queue.add(
-            OfflineQueueEntry(
-              id: _nextLocalId('queue'),
-              entity: 'task',
-              operation: 'delete',
-              localId: id,
-              payload: const <String, dynamic>{},
-              createdAt: DateTime.now(),
-            ),
-          );
-        }
-        saveOfflineSection(data, _key, items, queue);
-      });
-      await _refreshCounts();
     }
+
+    await _store.update((data) {
+      final section = offlineSection(data, _key);
+      final items = offlineSectionItems(section)
+          .where((entry) => entry['id'] != id)
+          .toList();
+      var queue = offlineSectionQueue(section)
+          .where((entry) => entry.localId != id)
+          .toList();
+      if (!_isLocalId(id)) {
+        queue.add(
+          OfflineQueueEntry(
+            id: _nextLocalId('queue'),
+            entity: 'task',
+            operation: 'delete',
+            localId: id,
+            payload: const <String, dynamic>{},
+            createdAt: DateTime.now(),
+          ),
+        );
+      }
+      saveOfflineSection(data, _key, items, queue);
+    });
+    await _refreshCounts();
+  }
+
+  Map<String, dynamic>? _findEntry(
+    List<Map<String, dynamic>> items,
+    String id,
+  ) {
+    for (final entry in items) {
+      if (entry['id']?.toString() == id) return entry;
+    }
+    return null;
   }
 
   @override
@@ -457,6 +510,14 @@ class OfflineTaskRepository extends ChangeNotifier
               );
             }
             saveOfflineSection(data, _key, items, remaining);
+            if (remote.id != entry.localId) {
+              rewriteOfflineStoreIds(
+                data,
+                entry.localId,
+                remote.id,
+                exceptKey: _key,
+              );
+            }
           });
         } else if (entry.operation == 'update') {
           final remote = await _remote.updateTask(entry.localId, entry.payload);

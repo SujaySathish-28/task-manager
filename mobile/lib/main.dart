@@ -23,8 +23,10 @@ import 'features/auth/presentation/auth_controller.dart';
 import 'features/dashboard/data/dashboard_repository.dart';
 import 'features/onboarding/data/assistant_repository.dart';
 import 'features/onboarding/presentation/assistant_profile_controller.dart';
+import 'features/reminders/data/offline_reminder_repository.dart';
 import 'features/reminders/data/reminder_repository.dart';
 import 'features/reminders/presentation/reminder_controller.dart';
+import 'features/tasks/data/offline_task_repository.dart';
 import 'features/tasks/data/task_repository.dart';
 import 'features/tasks/presentation/task_controller.dart';
 
@@ -52,6 +54,8 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
   late final ApiClient _apiClient;
   late final AuthController _authController;
   late final AssistantProfileController _assistantProfileController;
+  late final OfflineTaskRepository _taskRepository;
+  late final OfflineReminderRepository _reminderRepository;
   late final TaskController _taskController;
   late final ReminderController _reminderController;
   late final AlarmController _alarmController;
@@ -86,8 +90,24 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
       _authController,
       offlineStore: _offlineStore,
     );
-    _taskController = TaskController(HttpTaskRepository(_apiClient));
-    _reminderController = ReminderController(HttpReminderRepository(_apiClient), _notificationService);
+    _taskRepository = OfflineTaskRepository(
+      remote: HttpTaskRepository(_apiClient),
+      store: _offlineStore,
+      sync: _offlineSync,
+    );
+    _reminderRepository = OfflineReminderRepository(
+      remote: HttpReminderRepository(_apiClient),
+      store: _offlineStore,
+      sync: _offlineSync,
+    );
+    _taskController = TaskController(
+      _taskRepository,
+      notifications: _notificationService,
+    );
+    _reminderController = ReminderController(
+      _reminderRepository,
+      _notificationService,
+    );
     _alarmController = AlarmController(LocalAlarmRepository(_notificationService));
     _dashboardRepository = HttpDashboardRepository(_apiClient);
 
@@ -112,8 +132,40 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     _authController.initialize();
     _voiceController.initialize();
     _voiceController.updateProfile(_assistantProfileController.profile);
-    _notificationService.initialize(apiBaseUrl: _serverConfig.apiBaseUrl);
+    unawaited(_bootstrapNotifications());
     _alarmController.load();
+  }
+
+  Future<void> _bootstrapNotifications() async {
+    try {
+      await _notificationService.initialize(apiBaseUrl: _serverConfig.apiBaseUrl);
+      await _notificationService.rescheduleAllAlarms();
+    } catch (_) {
+      // Notification setup is best effort and must not block app startup.
+    }
+  }
+
+  Future<void> _replayOfflineChanges() async {
+    try {
+      final data = await _offlineStore.read();
+      final hasQueued = ['tasks', 'reminders'].any(
+        (key) => offlineSectionQueue(offlineSection(data, key)).isNotEmpty,
+      );
+      if (!hasQueued) return;
+      final synced = await _offlineSync.syncAll();
+      if (!synced) return;
+      await _taskController.load(showLoading: false);
+      await _reminderController.load(force: true);
+      try {
+        final tasks = await _taskRepository.fetchTasks();
+        await _notificationService.syncTasks(tasks.tasks);
+        await _notificationService.syncReminders(_reminderController.items);
+      } catch (_) {
+        // Synced data is authoritative even if rescheduling fails.
+      }
+    } catch (_) {
+      // Offline queues stay saved until the next online attempt.
+    }
   }
 
   void _handleAuthChanged() {
@@ -122,8 +174,12 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
       _reminderController.reset();
       unawaited(_voiceController.reset());
     } else if (_authController.status == AuthStatus.authenticated) {
-      _reminderController.load(force: true);
-      _alarmController.load(force: true);
+      final loads = Future.wait<void>([
+        _taskController.load(),
+        _reminderController.load(force: true),
+        _alarmController.load(force: true),
+      ]);
+      unawaited(loads.then((_) => _replayOfflineChanges()));
       unawaited(_voiceController.initialize());
       _voiceController.updateProfile(_assistantProfileController.profile);
     }
@@ -159,6 +215,8 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
     _assistantProfileController.dispose();
     _taskController.dispose();
     _reminderController.dispose();
+    _taskRepository.dispose();
+    _reminderRepository.dispose();
     _alarmController.dispose();
     _authController.dispose();
     _serverConfig.dispose();

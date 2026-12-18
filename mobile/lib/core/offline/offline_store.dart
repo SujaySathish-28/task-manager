@@ -279,3 +279,25 @@ List<OfflineQueueEntry> rewriteOfflineQueueIds(
     );
   }).toList(growable: false);
 }
+
+/// Replaces references to a temporary local id across every cached offline
+/// section (items and queued payloads), excluding [exceptKey] which the caller
+/// is already rewriting.
+void rewriteOfflineStoreIds(
+  Map<String, dynamic> data,
+  String oldId,
+  String newId, {
+  String? exceptKey,
+}) {
+  for (final key in data.keys.toList(growable: false)) {
+    if (key == exceptKey) continue;
+    final raw = data[key];
+    if (raw is! Map) continue;
+    final section = Map<String, dynamic>.from(raw);
+    if (section['items'] is! List && section['queue'] is! List) continue;
+    final replaced = replaceOfflineIdValue(section, oldId, newId);
+    if (replaced is Map) {
+      data[key] = Map<String, dynamic>.from(replaced);
+    }
+  }
+}

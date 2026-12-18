@@ -70,6 +70,7 @@ class _AlarmEditorState extends State<_AlarmEditor> {
   late TimeOfDay _time;
   late TextEditingController _label;
   late AlarmRepeat _repeat;
+  late int _weekday;
 
   @override
   void initState() {
@@ -77,15 +78,18 @@ class _AlarmEditorState extends State<_AlarmEditor> {
     _time = TimeOfDay(hour: widget.alarm?.hour ?? 7, minute: widget.alarm?.minute ?? 0);
     _label = TextEditingController(text: widget.alarm?.label ?? '');
     _repeat = widget.alarm?.repeat ?? AlarmRepeat.once;
+    _weekday = widget.alarm?.weekday ?? DateTime.now().weekday;
   }
   @override
   void dispose() { _label.dispose(); super.dispose(); }
+
+  static const _weekdayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
   @override
   Widget build(BuildContext context) {
     return Padding(
       padding: EdgeInsets.fromLTRB(20, 16, 20, MediaQuery.viewInsetsOf(context).bottom + 20),
-      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Text(widget.alarm == null ? 'New alarm' : 'Edit alarm', style: Theme.of(context).textTheme.titleLarge),
         const SizedBox(height: 12),
         ListTile(contentPadding: EdgeInsets.zero, title: const Text('Time'), subtitle: Text(_time.format(context)), trailing: const Icon(Icons.schedule), onTap: () async {
@@ -94,21 +98,34 @@ class _AlarmEditorState extends State<_AlarmEditor> {
         }),
         TextField(controller: _label, decoration: const InputDecoration(labelText: 'Label', border: OutlineInputBorder())),
         const SizedBox(height: 12),
-        DropdownButtonFormField<AlarmRepeat>(value: _repeat, decoration: const InputDecoration(labelText: 'Repeat', border: OutlineInputBorder()), items: const [
+        DropdownButtonFormField<AlarmRepeat>(initialValue: _repeat, decoration: const InputDecoration(labelText: 'Repeat', border: OutlineInputBorder()), items: const [
           DropdownMenuItem(value: AlarmRepeat.once, child: Text('Once')),
           DropdownMenuItem(value: AlarmRepeat.daily, child: Text('Daily')),
           DropdownMenuItem(value: AlarmRepeat.weekdays, child: Text('Weekdays (Mon-Fri)')),
           DropdownMenuItem(value: AlarmRepeat.weekly, child: Text('Weekly')),
         ], onChanged: (v) => setState(() => _repeat = v ?? AlarmRepeat.once)),
+        if (_repeat == AlarmRepeat.weekly) ...[
+          const SizedBox(height: 12),
+          DropdownButtonFormField<int>(initialValue: _weekday, decoration: const InputDecoration(labelText: 'Day of week', border: OutlineInputBorder()), items: [
+            for (var day = DateTime.monday; day <= DateTime.sunday; day++)
+              DropdownMenuItem(value: day, child: Text(_weekdayNames[day - 1])),
+          ], onChanged: (v) => setState(() => _weekday = v ?? _weekday)),
+        ],
         const SizedBox(height: 16),
         FilledButton(onPressed: () async {
           final controller = context.read<AlarmController>();
-          final alarm = widget.alarm?.copyWith(label: _label.text.trim(), hour: _time.hour, minute: _time.minute, repeat: _repeat, enabled: true)
-              ?? LocalAlarmRepository.create(label: _label.text.trim(), hour: _time.hour, minute: _time.minute, repeat: _repeat, weekday: DateTime.now().weekday);
+          final alarm = widget.alarm?.copyWith(label: _label.text.trim(), hour: _time.hour, minute: _time.minute, repeat: _repeat, weekday: _weekday, enabled: true)
+              ?? LocalAlarmRepository.create(label: _label.text.trim(), hour: _time.hour, minute: _time.minute, repeat: _repeat, weekday: _weekday);
           await controller.save(alarm);
-          if (context.mounted) Navigator.of(context).pop();
+          if (!context.mounted) return;
+          final error = controller.error;
+          if (error != null) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
+            return;
+          }
+          Navigator.of(context).pop();
         }, child: const Text('Save alarm')),
-      ]),
+      ])),
     );
   }
 }

@@ -56,7 +56,15 @@ mobile/
   android/                    Android host project
 ```
 
-State uses `provider` with small `ChangeNotifier` controllers. There is no hidden persistence layer: session restore calls `GET /api/auth/me`, and every task/dashboard/profile read goes through the existing Express API.
+State uses `provider` with small `ChangeNotifier` controllers. Session restore calls `GET /api/auth/me`, and dashboard/profile reads go through the existing Express API. Tasks and reminders use local-first repositories that cache data in app-private JSON storage (`offline/offline_cache.json`), keep working without a connection, and queue mutations for replay when the server is reachable again. Alarms are stored locally on the device.
+
+## Offline Tasks, Reminders, and Alarms
+
+- Tasks, reminders, and alarms can be created, edited, completed, toggled, and deleted without a network or backend connection.
+- Offline mutations are persisted immediately and replayed through `OfflineSyncService` when connectivity returns; local ids are rewritten to server ids after sync.
+- Every reminder and task schedules local notifications **15 minutes and 5 minutes before** its due/remind time (reminders also notify at the reminder time). Recurring reminders schedule their upcoming occurrences.
+- Alarms use a dedicated alarm notification channel with alarm audio attributes and full-screen intent support, request notification/exact-alarm/full-screen permissions when saved, and support dismiss and 5-minute snooze actions.
+- Creating tasks, reminders, or alarms with the **local voice assistant** remains unavailable offline; the assistant keeps its honest refusal and continues to handle device actions such as opening apps/settings and calling contacts.
 
 ## Offline-First AI Voice Assistant
 
@@ -129,9 +137,9 @@ Device actions (open app, call, Todo, Tasks, settings)
 ### Known Status
 
 - ✅ `flutter analyze --no-pub`: **0 errors**
-- ✅ `flutter test --no-pub`: **47/47 pass**
+- ✅ `flutter test --no-pub`: **56/56 pass** (includes offline repository persistence/sync and notification id tests)
 - ✅ **On-device verification** — On the connected arm64 phone, Whisper, Piper, and the GGUF LLM downloaded and verified on first use; typed and spoken commands were transcribed locally, answered by the local LLM, spoken by local Piper TTS, and device actions (open app, open Wi-Fi settings, call contact) executed. Calling a contact resolves it locally, asks for confirmation and phone permission, then opens the dialer and places the call.
-- ⚠️ **Offline capability limits** — The local assistant handles device actions (open app, open system setting, find/call contact, uninstall app). Task, reminder, alarm, and to-do creation remain unavailable offline and the assistant is prompted to say so.
+- ⚠️ **Offline assistant limits** — The local assistant handles device actions (open app, open system setting, find/call contact, uninstall app). Task, reminder, alarm, and to-do creation through the voice assistant remain unavailable offline and the assistant is prompted to say so; use the Tasks, Reminders, and Alarms screens for full offline management.
 - ⚠️ **ONNX Runtime JNI workaround** — `onnxruntime-android` 1.20.0's `libonnxruntime4j_jni.so` is patched in `android/app/src/main/jniLibs/<abi>/` to require symbol version `VERS_1.28.2` so it resolves against sherpa_onnx's bundled `libonnxruntime.so`. See `android/app/build.gradle.kts`.
 
 ### Troubleshooting

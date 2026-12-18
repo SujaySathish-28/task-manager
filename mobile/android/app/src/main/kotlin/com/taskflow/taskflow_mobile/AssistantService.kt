@@ -662,7 +662,7 @@ class AssistantService : Service() {
                                 return@post
                             }
                             localCapture = null
-                            onAudioCaptured(file, durationMs, sampleRate)
+                            onAudioCaptured(file, durationMs, sampleRate, attempt)
                         }
                     }
 
@@ -698,7 +698,12 @@ class AssistantService : Service() {
         }
     }
 
-    private fun onAudioCaptured(file: File, durationMs: Long, sampleRate: Int) {
+    private fun onAudioCaptured(
+        file: File,
+        durationMs: Long,
+        sampleRate: Int,
+        captureId: Int,
+    ) {
         if (isStopping || !turnActive) {
             file.delete()
             return
@@ -736,6 +741,7 @@ class AssistantService : Service() {
                 "durationMs" to durationMs,
                 "sampleRate" to sampleRate,
                 "mimeType" to "audio/wav",
+                "captureId" to "$sessionGeneration:$captureId",
             ),
         )
     }

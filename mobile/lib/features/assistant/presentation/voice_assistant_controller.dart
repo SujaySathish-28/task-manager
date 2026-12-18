@@ -9,12 +9,15 @@ import '../../../core/errors/api_exception.dart';
 import '../../../core/models/assistant_profile.dart';
 import '../../../core/utils/timezone_service.dart';
 import '../../../core/utils/wake_word_profiles.dart';
+import '../data/contact_matcher.dart';
 import '../data/local_inference_exception.dart';
+import '../data/local_intent_fast_path.dart';
 import '../data/local_llm.dart';
 import '../data/local_model_manifest.dart';
 import '../data/local_model_manager.dart';
 import '../data/local_speech_recognizer.dart';
 import '../data/local_tts.dart';
+import '../data/speech_transcript_cleaner.dart';
 import '../data/voice_api.dart';
 import '../data/voice_platform.dart';
 import '../../../core/offline/offline_sync_service.dart';
@@ -126,6 +129,16 @@ class VoiceAssistantController extends ChangeNotifier {
       StreamController<LocalModelState>.broadcast();
   final Map<LocalModelId, LocalModelState> _lastModelStates = {};
   LocalLlmService? _localLlm;
+  LocalSpeechRecognizer? _localSpeech;
+  LocalTts? _localTts;
+  final Map<String, Uint8List> _ttsCache = <String, Uint8List>{};
+  final Map<String, Future<Uint8List>> _ttsInFlight =
+      <String, Future<Uint8List>>{};
+  final Set<String> _processedCaptureIds = <String>{};
+  List<ContactCandidate>? _allContactsCache;
+  DateTime? _allContactsFetchedAt;
+  String? _lastAudioTranscript;
+  DateTime? _lastAudioTranscriptAt;
 
   Stream<LocalPipelineState> get pipelineStateChanges =>
       _pipelineStateController.stream;
@@ -449,6 +462,7 @@ class VoiceAssistantController extends ChangeNotifier {
         captureTimeout: captureTimeout,
         sensitivity: sensitivity,
       );
+      unawaited(_prewarmLocalPipeline());
       return true;
     } on VoicePlatformException catch (error) {
       _phase = VoiceAssistantPhase.off;
@@ -532,6 +546,7 @@ class VoiceAssistantController extends ChangeNotifier {
         locale: locale,
         captureTimeout: captureTimeout,
       );
+      unawaited(_prewarmLocalPipeline());
       return true;
     } on VoicePlatformException catch (error) {
       _phase = _continuous
@@ -772,6 +787,8 @@ class VoiceAssistantController extends ChangeNotifier {
     _error = null;
     _notice = null;
     _lastWakeAt = null;
+    _allContactsCache = null;
+    _allContactsFetchedAt = null;
     _notify();
     try {
       await _platform.stopListening();
@@ -871,6 +888,7 @@ class VoiceAssistantController extends ChangeNotifier {
         _contactChoices = null;
         _setPipelineState(LocalPipelineState.wakeWordDetected);
         final profile = _profile;
+        unawaited(_prewarmLocalPipeline());
         if (_modelManager != null &&
             profile != null &&
             profile.voiceEnabled &&
@@ -931,13 +949,99 @@ class VoiceAssistantController extends ChangeNotifier {
     }
   }
 
+  /// Loads already-installed local models and the short wake greeting in the
+  /// background so the first command does not pay model-load latency.
+  Future<void> _prewarmLocalPipeline() async {
+    final manager = _modelManager;
+    final profile = _profile;
+    if (_disposed || manager == null || profile == null) return;
+    if (!profile.voiceEnabled) return;
+
+    if (manager.isReady(LocalModelId.whisper)) {
+      final speech = _localSpeech ??= LocalSpeechRecognizer();
+      unawaited(
+        speech.warmUp(
+          encoderPath: manager.filePath(
+            LocalModelId.whisper,
+            whisperEncoderRelative,
+          ),
+          decoderPath: manager.filePath(
+            LocalModelId.whisper,
+            whisperDecoderRelative,
+          ),
+          tokensPath: manager.filePath(
+            LocalModelId.whisper,
+            whisperTokensRelative,
+          ),
+          language: locale.startsWith('en') ? 'en' : locale,
+        ),
+      );
+    }
+    if (profile.voiceRepliesEnabled && manager.isReady(LocalModelId.piper)) {
+      final tts = _localTts ??= LocalTts();
+      unawaited(
+        tts.warmUp(
+          modelPath: manager.filePath(
+            LocalModelId.piper,
+            piperModelRelative,
+          ),
+          lexiconPath: manager.filePath(
+            LocalModelId.piper,
+            lexiconFileName,
+          ),
+          tokensPath: manager.filePath(
+            LocalModelId.piper,
+            piperTokensRelative,
+          ),
+        ),
+      );
+      unawaited(_prewarmGreeting());
+    }
+    if (manager.isReady(LocalModelId.llm)) {
+      final llm = _localLlm ??= LocalLlmService();
+      unawaited(
+        llm.warmUp(
+          modelPath: manager.filePath(LocalModelId.llm, llmModelFileName),
+        ),
+      );
+    }
+    if (!manager.isReady(LocalModelId.vad) &&
+        manager.specs.any((spec) => spec.id == LocalModelId.vad)) {
+      // Tiny VAD model: fetch it in the background on first use so native
+      // endpointing can switch from the energy fallback to Silero.
+      unawaited(manager.ensureReady(LocalModelId.vad).catchError((_) {}));
+    }
+  }
+
+  Future<void> _prewarmGreeting() async {
+    if (_disposed) return;
+    try {
+      await _synthesizeLocalTts('How can I help?');
+    } catch (_) {
+      // Best effort; the greeting falls back when actually requested.
+    }
+  }
+
   Future<void> _handleLocalAudioCaptured(
     VoiceAudioCapturedEvent event,
   ) async {
     final manager = _modelManager;
     final path = event.path;
     if (manager == null) return;
-    if (_sending) {
+    final captureId = event.captureId.trim();
+    if (captureId.isNotEmpty) {
+      if (_processedCaptureIds.contains(captureId)) {
+        unawaited(_deleteTemporaryAudio(path));
+        return;
+      }
+      _processedCaptureIds.add(captureId);
+      if (_processedCaptureIds.length > 64) {
+        _processedCaptureIds.remove(_processedCaptureIds.first);
+      }
+    }
+    if (_sending ||
+        _phase == VoiceAssistantPhase.thinking ||
+        _phase == VoiceAssistantPhase.speaking) {
       unawaited(_deleteTemporaryAudio(path));
       return;
     }
@@ -971,7 +1075,8 @@ class VoiceAssistantController extends ChangeNotifier {
       }
       if (_isStale(generation)) return;
 
-      final transcript = await LocalSpeechRecognizer.transcribeWavFile(
+      final speech = _localSpeech ??= LocalSpeechRecognizer();
+      final transcript = await speech.transcribeWavFile(
         wavPath: path,
         encoderPath: manager.filePath(
           LocalModelId.whisper,
@@ -989,7 +1094,7 @@ class VoiceAssistantController extends ChangeNotifier {
       );
       if (_isStale(generation)) return;
 
-      final trimmed = transcript.trim();
+      final trimmed = cleanSpeechTranscript(transcript);
       if (trimmed.isEmpty) {
         _sending = false;
         _notice = "I didn't catch that. Please try again.";
@@ -997,6 +1102,18 @@ class VoiceAssistantController extends ChangeNotifier {
         await _finishTurn();
         return;
       }
+      final now = DateTime.now();
+      if (captureId.isEmpty &&
+          trimmed == _lastAudioTranscript &&
+          _lastAudioTranscriptAt != null &&
+          now.difference(_lastAudioTranscriptAt!) <
+              const Duration(milliseconds: 1500)) {
+        _sending = false;
+        await _finishTurn();
+        return;
+      }
+      _lastAudioTranscript = trimmed;
+      _lastAudioTranscriptAt = now;
       if (_profile == null) {
         _sending = false;
         await _finishTurn();
@@ -1075,8 +1192,14 @@ class VoiceAssistantController extends ChangeNotifier {
   }
 
   void _handleTranscript(String text) {
-    final transcript = text.trim();
-    if (transcript.isEmpty || _sending || _profile == null) return;
+    final transcript = cleanSpeechTranscript(text);
+    if (transcript.isEmpty ||
+        _sending ||
+        _phase == VoiceAssistantPhase.thinking ||
+        _phase == VoiceAssistantPhase.speaking ||
+        _profile == null) {
+      return;
+    }
     final history = _historyForRequest();
     _error = null;
     _notice = null;
@@ -1167,6 +1290,24 @@ class VoiceAssistantController extends ChangeNotifier {
     _setPipelineState(LocalPipelineState.thinking);
     unawaited(_setNativeStage(LocalPipelineState.thinking));
     _notify();
+
+    final fastResponse = fastLocalIntent(transcript);
+    if (fastResponse != null && fastResponse.action != null) {
+      final action = PendingDeviceAction(
+        id: 'local-${fastResponse.action}',
+        action: fastResponse.action!,
+        arguments: fastResponse.arguments,
+        description: fastResponse.reply.isEmpty
+            ? fastResponse.action!
+            : fastResponse.reply,
+        requiresConfirmation: true,
+      );
+      _setPipelineState(LocalPipelineState.executingAction);
+      unawaited(_setNativeStage(LocalPipelineState.executingAction));
+      _notify();
+      await _handleDeviceAction(action, locale, generation);
+      return;
+    }
 
     try {
       try {
@@ -1515,8 +1656,20 @@ class VoiceAssistantController extends ChangeNotifier {
       return;
     }
     try {
-      final contacts = await _platform.searchContacts(name);
-      if (_isStale(generation)) return;
+      // On-device phonetic/fuzzy matching reads the contact list in-process.
+      // The legacy SQL substring lookup remains the fallback.
+      var contacts = const <ContactCandidate>[];
+      try {
+        final all = await _loadAllContacts();
+        if (_isStale(generation)) return;
+        contacts = rankContacts(name, all);
+      } catch (_) {
+        // Fall through to the native substring lookup below.
+      }
+      if (contacts.isEmpty) {
+        contacts = await _platform.searchContacts(name);
+        if (_isStale(generation)) return;
+      }
       if (contacts.isEmpty) {
         await _deliverDeviceReply(
           "I couldn't find a contact named $name.",
@@ -1525,6 +1678,11 @@ class VoiceAssistantController extends ChangeNotifier {
         );
         return;
       }
+      final normalizedQuery = normalizeContactName(name);
+      final hasAlternativeName = contacts.any(
+        (contact) => normalizeContactName(contact.name) != normalizedQuery,
+      );
+      final label = hasAlternativeName ? 'matching' : 'named';
       if (!forCalling) {
         if (contacts.length == 1) {
           final contact = contacts.first;
@@ -1540,7 +1698,7 @@ class VoiceAssistantController extends ChangeNotifier {
             forCalling: false,
           );
           await _deliverDeviceReply(
-            'I found ${contacts.length} contacts named $name. Take a look '
+            'I found ${contacts.length} contacts $label $name. Take a look '
                 'at the list.',
             generation,
             language: language,
@@ -1569,7 +1727,7 @@ class VoiceAssistantController extends ChangeNotifier {
           forCalling: true,
         );
         await _deliverDeviceReply(
-          'I found ${contacts.length} contacts named $name. Which one '
+          'I found ${contacts.length} contacts $label $name. Which one '
               'should I call?',
           generation,
           language: language,
@@ -1585,6 +1743,25 @@ class VoiceAssistantController extends ChangeNotifier {
         generation,
         language: language,
       );
+    }
+  }
+
+  Future<List<ContactCandidate>> _loadAllContacts() async {
+    final now = DateTime.now();
+    final fetchedAt = _allContactsFetchedAt;
+    if (_allContactsCache != null &&
+        fetchedAt != null &&
+        now.difference(fetchedAt) < const Duration(seconds: 60)) {
+      return _allContactsCache!;
+    }
+    try {
+      final contacts = await _platform.listContacts();
+      _allContactsCache = contacts;
+      _allContactsFetchedAt = now;
+      return contacts;
+    } catch (_) {
+      if (_allContactsCache != null) return _allContactsCache!;
+      rethrow;
     }
   }
 
@@ -1680,27 +1857,9 @@ class VoiceAssistantController extends ChangeNotifier {
     String reply,
     int generation,
   ) async {
-    final manager = _modelManager;
-    if (manager == null) return false;
+    if (_modelManager == null) return false;
     try {
-      try {
-        await manager.ensureReady(LocalModelId.piper);
-      } on LocalModelException catch (error) {
-        throw LocalInferenceException(error.code, error.message);
-      } catch (_) {
-        throw const LocalInferenceException(
-          'tts_model_unavailable',
-          'The on-device voice could not be prepared.',
-        );
-      }
-      if (_isStale(generation)) return true;
-
-      final bytes = await LocalTts.synthesizeWavBytes(
-        modelPath: manager.filePath(LocalModelId.piper, piperModelRelative),
-        lexiconPath: manager.filePath(LocalModelId.piper, lexiconFileName),
-        tokensPath: manager.filePath(LocalModelId.piper, piperTokensRelative),
-        text: text,
-      );
+      final bytes = await _synthesizeLocalTts(text);
       if (_isStale(generation)) return true;
       _setPipelineState(LocalPipelineState.speaking);
       await _platform.playAudio(
@@ -1728,6 +1887,60 @@ class VoiceAssistantController extends ChangeNotifier {
       }
       return false;
     }
+  }
+
+  Future<Uint8List> _synthesizeLocalTts(String text) async {
+    final cached = _ttsCache[text];
+    if (cached != null) return cached;
+    final inFlight = _ttsInFlight[text];
+    if (inFlight != null) return inFlight;
+    final future = _synthesizeLocalTtsUncached(text);
+    _ttsInFlight[text] = future;
+    try {
+      return await future;
+    } finally {
+      _ttsInFlight.remove(text);
+    }
+  }
+
+  Future<Uint8List> _synthesizeLocalTtsUncached(String text) async {
+    final cached = _ttsCache[text];
+    if (cached != null) return cached;
+    final manager = _modelManager;
+    if (manager == null) {
+      throw const LocalInferenceException(
+        'tts_model_unavailable',
+        'The on-device voice could not be prepared.',
+      );
+    }
+    try {
+      await manager.ensureReady(LocalModelId.piper);
+    } on LocalModelException catch (error) {
+      throw LocalInferenceException(error.code, error.message);
+    } catch (_) {
+      throw const LocalInferenceException(
+        'tts_model_unavailable',
+        'The on-device voice could not be prepared.',
+      );
+    }
+    final tts = _localTts ??= LocalTts();
+    final bytes = await tts.synthesizeWavBytes(
+      modelPath: manager.filePath(LocalModelId.piper, piperModelRelative),
+      lexiconPath: manager.filePath(LocalModelId.piper, lexiconFileName),
+      tokensPath: manager.filePath(LocalModelId.piper, piperTokensRelative),
+      text: text,
+    );
+    if (bytes.isEmpty) {
+      throw const LocalInferenceException(
+        'tts_empty_audio',
+        'The on-device voice did not produce any audio.',
+      );
+    }
+    if (_ttsCache.length >= 16) {
+      _ttsCache.remove(_ttsCache.keys.first);
+    }
+    _ttsCache[text] = bytes;
+    return bytes;
   }
 
   /// Whether the assistant's reply is a question or invitation that expects a
@@ -1815,6 +2028,8 @@ class VoiceAssistantController extends ChangeNotifier {
     unawaited(_pipelineStateController.close());
     unawaited(_modelStatusController.close());
     unawaited(_localLlm?.dispose() ?? Future<void>.value());
+    unawaited(_localSpeech?.dispose() ?? Future<void>.value());
+    unawaited(_localTts?.dispose() ?? Future<void>.value());
     _modelManager?.removeListener(_handleModelManagerChanged);
     _api.close();
     super.dispose();

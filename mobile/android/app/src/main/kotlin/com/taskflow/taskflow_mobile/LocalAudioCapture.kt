@@ -24,11 +24,12 @@ import kotlin.math.sqrt
  * Captures 16 kHz mono PCM16 microphone audio for the on-device Whisper
  * pipeline and writes it to an app-private WAV file.
  *
- * Recording is endpointed locally with a small adaptive energy detector:
- * capture starts as soon as speech is heard, stops after a short silence,
- * and never exceeds the requested timeout. The captured audio stays in
- * app-private cache storage and is only ever read by the local recognizer.
- * Audio is discarded when listening is cancelled or speech never starts.
+ * Recording is endpointed locally with an optional Silero VAD model and an
+ * adaptive energy detector fallback: capture starts as soon as speech is
+ * heard, stops after a short silence, and never exceeds the requested timeout.
+ * The captured audio stays in app-private cache storage and is only ever read
+ * by the local recognizer. Audio is discarded when listening is cancelled or
+ * speech never starts.
  */
 internal class LocalAudioCapture(private val context: Context) {
     class CaptureException(val code: String, override val message: String) : Exception(message)
@@ -74,6 +75,7 @@ internal class LocalAudioCapture(private val context: Context) {
             var file: File? = null
             var record: AudioRecord? = null
             var stream: FileOutputStream? = null
+            var sileroVad: SileroVad? = null
             try {
                 val dir = File(context.cacheDir, AUDIO_DIR).apply { mkdirs() }
                 sweepOldFiles(dir)
@@ -115,6 +117,9 @@ internal class LocalAudioCapture(private val context: Context) {
 
                 val frame = ShortArray(FRAME_SAMPLES)
                 val bytes = ByteArray(FRAME_SAMPLES * 2)
+                val vadInput = FloatArray(VAD_WINDOW_SIZE)
+                var vadFill = 0
+                sileroVad = SileroVad.tryCreate(context)
                 var totalSamples = 0L
                 var speechStarted = false
                 var speechStartMs = 0L
@@ -137,20 +142,51 @@ internal class LocalAudioCapture(private val context: Context) {
                     }
 
                     var sumSquares = 0.0
+                    var frameVadMax = -1f
                     for (i in 0 until read) {
                         val sample = frame[i]
                         sumSquares += (sample * sample).toDouble()
                         bytes[i * 2] = (sample.toInt() and 0xFF).toByte()
                         bytes[i * 2 + 1] = ((sample.toInt() shr 8) and 0xFF).toByte()
+                        val vad = sileroVad
+                        if (vad != null) {
+                            vadInput[vadFill++] = sample / 32768f
+                            if (vadFill == VAD_WINDOW_SIZE) {
+                                val probability = vad.probability(vadInput)
+                                if (probability == null) {
+                                    vad.close()
+                                    sileroVad = null
+                                } else if (probability > frameVadMax) {
+                                    frameVadMax = probability
+                                }
+                                vadFill = 0
+                            }
+                        }
                     }
                     stream.write(bytes, 0, read * 2)
                     totalSamples += read
                     val totalMs = totalSamples * 1000L / SAMPLE_RATE
                     val rms = sqrt(sumSquares / read)
-                    val threshold = max(380.0, noiseFloor * 2.6 + 110.0)
+                    val threshold = max(320.0, noiseFloor * 2.4 + 90.0)
+                    val vadReady = sileroVad != null && frameVadMax >= 0f
+                    // Hybrid endpointing: Silero catches quiet speech while
+                    // the adaptive energy check keeps loud speech reliable if
+                    // the optional model is missing or misses a syllable.
+                    val energySpeech = rms >= threshold
+                    val energyContinue = rms >= threshold * 0.8
+                    val isVoice = if (vadReady) {
+                        frameVadMax >= VAD_START_THRESHOLD || energySpeech
+                    } else {
+                        energySpeech
+                    }
+                    val continuesVoice = if (vadReady) {
+                        frameVadMax >= VAD_CONTINUE_THRESHOLD || energyContinue
+                    } else {
+                        energyContinue
+                    }
 
                     if (!speechStarted) {
-                        if (rms >= threshold) {
+                        if (isVoice) {
                             speechStarted = true
                             speechStartMs = totalMs
                             lastVoiceMs = totalMs
@@ -163,7 +199,7 @@ internal class LocalAudioCapture(private val context: Context) {
                                 noiseFloor * 0.97 + rms * 0.03
                             }
                         }
-                    } else if (rms >= threshold * 0.8) {
+                    } else if (continuesVoice) {
                         lastVoiceMs = totalMs
                     }
 
@@ -257,6 +293,11 @@ internal class LocalAudioCapture(private val context: Context) {
                 }
                 try {
                     record?.release()
+                } catch (_: Exception) {
+                    // Ignore teardown races.
+                }
+                try {
+                    sileroVad?.close()
                 } catch (_: Exception) {
                     // Ignore teardown races.
                 }
@@ -401,8 +442,11 @@ internal class LocalAudioCapture(private val context: Context) {
         const val SAMPLE_RATE = 16_000
         const val WAV_HEADER_SIZE = 44
         private const val FRAME_SAMPLES = 1_600 // 100 ms at 16 kHz
-        private const val SILENCE_END_MS = 1_400L
-        private const val MIN_SPEECH_MS = 250L
+        private const val VAD_WINDOW_SIZE = 512 // Silero VAD window at 16 kHz
+        private const val VAD_START_THRESHOLD = 0.5f
+        private const val VAD_CONTINUE_THRESHOLD = 0.35f
+        private const val SILENCE_END_MS = 700L
+        private const val MIN_SPEECH_MS = 220L
         private const val MIN_EARLY_FINISH_MS = 450L
         private const val AUDIO_RETENTION_MS = 60L * 60L * 1000L
         private const val MAX_RETAINED_FILES = 8

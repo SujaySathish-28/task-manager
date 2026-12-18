@@ -273,6 +273,10 @@ internal object AssistantBridge {
                     result.success(DeviceActions.searchContacts(context, query))
                 }
 
+                "listContacts" -> {
+                    result.success(DeviceActions.listContacts(context))
+                }
+
                 "dialNumber" -> {
                     val number = call.argument<String>("number").orEmpty()
                     result.success(DeviceActions.dialNumber(context, number))

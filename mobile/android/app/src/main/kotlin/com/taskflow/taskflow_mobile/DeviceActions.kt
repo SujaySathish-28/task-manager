@@ -27,6 +27,7 @@ import java.util.Locale
 internal object DeviceActions {
     private const val MAX_NAME_LENGTH = 100
     private const val MAX_CONTACTS = 12
+    private const val MAX_LIST_CONTACTS = 2000
     private const val MAX_PHONE_LENGTH = 30
     private val PACKAGE_NAME = Regex("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")
     private val PHONE_CHARS = Regex("^[0-9+*#()\\s.,-]+$")
@@ -143,6 +144,44 @@ internal object DeviceActions {
     }
 
     fun searchContacts(context: Context, rawQuery: String): Map<String, Any?> {
+        ensureContactsPermission(context)
+        val query = validateName(rawQuery, "contact name")
+        val escaped = query
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        val selection =
+            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ? ESCAPE '\\'"
+        return mapOf(
+            "ok" to true,
+            "contacts" to queryContacts(
+                context,
+                selection = selection,
+                selectionArgs = arrayOf("%$escaped%"),
+                limit = MAX_CONTACTS,
+            ),
+        )
+    }
+
+    /**
+     * Returns device contacts to the Flutter layer for on-device phonetic and
+     * fuzzy name matching. The data is read only after Contacts permission is
+     * granted, stays inside the app process, and is never uploaded.
+     */
+    fun listContacts(context: Context): Map<String, Any?> {
+        ensureContactsPermission(context)
+        return mapOf(
+            "ok" to true,
+            "contacts" to queryContacts(
+                context,
+                selection = null,
+                selectionArgs = null,
+                limit = MAX_LIST_CONTACTS,
+            ),
+        )
+    }
+
+    private fun ensureContactsPermission(context: Context) {
         if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -151,11 +190,14 @@ internal object DeviceActions {
                 "Contacts permission is needed to look up contacts.",
             )
         }
-        val query = validateName(rawQuery, "contact name")
-        val escaped = query
-            .replace("\\", "\\\\")
-            .replace("%", "\\%")
-            .replace("_", "\\_")
+    }
+
+    private fun queryContacts(
+        context: Context,
+        selection: String?,
+        selectionArgs: Array<String>?,
+        limit: Int,
+    ): List<Map<String, Any?>> {
         val projection = arrayOf(
             ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
@@ -163,11 +205,8 @@ internal object DeviceActions {
             ContactsContract.CommonDataKinds.Phone.TYPE,
             ContactsContract.CommonDataKinds.Phone.LABEL,
         )
-        val selection =
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ? ESCAPE '\\'"
         val sortOrder =
             "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} COLLATE NOCASE ASC"
-
         val results = mutableListOf<Map<String, Any?>>()
         val seen = HashSet<String>()
         try {
@@ -175,7 +214,7 @@ internal object DeviceActions {
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                 projection,
                 selection,
-                arrayOf("%$escaped%"),
+                selectionArgs,
                 sortOrder,
             )?.use { cursor ->
                 val idIndex = cursor.getColumnIndexOrThrow(
@@ -193,7 +232,7 @@ internal object DeviceActions {
                 val labelIndex = cursor.getColumnIndexOrThrow(
                     ContactsContract.CommonDataKinds.Phone.LABEL,
                 )
-                while (cursor.moveToNext() && results.size < MAX_CONTACTS) {
+                while (cursor.moveToNext() && results.size < limit) {
                     val contactId = cursor.getString(idIndex).orEmpty()
                     val name = cursor.getString(nameIndex)?.trim().orEmpty()
                     val number = cursor.getString(numberIndex)?.trim().orEmpty()
@@ -229,7 +268,7 @@ internal object DeviceActions {
                 "I couldn't read contacts on this device.",
             )
         }
-        return mapOf("ok" to true, "contacts" to results)
+        return results
     }
 
     /**

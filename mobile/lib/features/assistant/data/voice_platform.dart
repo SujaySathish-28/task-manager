@@ -280,12 +280,14 @@ class VoiceAudioCapturedEvent extends VoicePlatformEvent {
     required this.durationMs,
     required this.sampleRate,
     this.mimeType = 'audio/wav',
+    this.captureId = '',
   });
 
   final String path;
   final int durationMs;
   final int sampleRate;
   final String mimeType;
+  final String captureId;
 }
 
 class VoiceStorageInfo {
@@ -402,6 +404,9 @@ abstract interface class VoicePlatform {
   Future<void> requestUninstall(String packageName);
 
   Future<List<ContactCandidate>> searchContacts(String query);
+
+  /// Reads contacts from the device for on-device phonetic/fuzzy matching.
+  Future<List<ContactCandidate>> listContacts();
 
   Future<void> dialNumber(String number);
 
@@ -579,7 +584,16 @@ class MethodChannelVoicePlatform
   @override
   Future<List<ContactCandidate>> searchContacts(String query) async {
     final map = await _invokeMap('searchContacts', {'query': query});
-    final raw = map['contacts'];
+    return _parseContacts(map['contacts']);
+  }
+
+  @override
+  Future<List<ContactCandidate>> listContacts() async {
+    final map = await _invokeMap('listContacts');
+    return _parseContacts(map['contacts']);
+  }
+
+  List<ContactCandidate> _parseContacts(Object? raw) {
     if (raw is! List) return const [];
     return raw
         .whereType<Map>()
@@ -668,6 +682,7 @@ class MethodChannelVoicePlatform
         durationMs: (map['durationMs'] as num?)?.toInt() ?? 0,
         sampleRate: (map['sampleRate'] as num?)?.toInt() ?? 16000,
         mimeType: map['mimeType']?.toString() ?? 'audio/wav',
+        captureId: map['captureId']?.toString() ?? '',
       ),
       'wake' => WakeWordDetectedEvent(
         profileId: map['profileId']?.toString(),

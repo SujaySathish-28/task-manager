@@ -61,6 +61,15 @@ class LocalLlmService {
       raw = await completer.future.timeout(const Duration(seconds: 120));
     } on TimeoutException {
       _pending.remove(id);
+      if (identical(_commandPort, port)) {
+        _failAll(
+          const LocalInferenceException(
+            'llm_timeout',
+            'The on-device language model took too long to answer.',
+          ),
+        );
+        _resetWorker();
+      }
       throw const LocalInferenceException(
         'llm_timeout',
         'The on-device language model took too long to answer.',
@@ -78,6 +87,16 @@ class LocalLlmService {
       debugPrint('[LocalLlm] action=${parsed.action} args=${parsed.arguments}');
     }
     return parsed;
+  }
+
+  /// Loads the model in the background without generating a reply.
+  Future<void> warmUp({required String modelPath}) async {
+    if (_disposed) return;
+    try {
+      await _ensureStarted(modelPath);
+    } catch (_) {
+      // Warm-up is opportunistic; a real request reports any error.
+    }
   }
 
   List<Map<String, String>> _trimHistory(List<Map<String, String>> history) {
@@ -306,6 +325,7 @@ class LocalLlmService {
           'The on-device language model stopped unexpectedly.',
         ),
       );
+      _resetWorker();
       return;
     }
     if (message is List) {
@@ -384,6 +404,7 @@ class LocalLlmService {
     _commandPort = null;
     _readyCompleter = null;
     _startFuture = null;
+    _loadedPath = null;
     if (isolate != null) {
       try {
         port?.send({'type': 'dispose'});
@@ -426,8 +447,8 @@ Future<void> _llmIsolateMain(List<Object?> args) async {
       LlamaModel(ModelSource.path(modelPath)),
       params: const ModelParams(
         contextSize: 2048,
-        numberOfThreads: 2,
-        numberOfThreadsBatch: 2,
+        numberOfThreads: 4,
+        numberOfThreadsBatch: 4,
         gpuLayers: 0,
         device: ComputeDevice.cpu,
         preferredBackend: GpuBackend.cpu,
@@ -562,7 +583,7 @@ Future<String> _generateInIsolate(
   );
 
   const params = GenerationParams(
-    maxTokens: 220,
+    maxTokens: 160,
     temp: 0.3,
     topK: 40,
     topP: 0.9,

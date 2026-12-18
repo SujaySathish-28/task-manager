@@ -3,9 +3,10 @@ const test = require('node:test')
 const { agent, connect, disconnect, signupAndLogin, cleanupUsers, withCsrf, uniqueEmail } = require('./helpers/harness')
 const Task = require('../../models/Task')
 
+test.before(async () => { await connect() })
+test.after(async () => { await disconnect() })
+
 test('reminder integration flow', async (t) => {
-  await connect()
-  t.after(async () => { await disconnect() })
   const client = agent()
   const auth = await signupAndLogin(client, 'reminder')
   t.after(async () => { await cleanupUsers(auth.userId) })
@@ -28,8 +29,6 @@ test('reminder integration flow', async (t) => {
 })
 
 test('reminder requires owned task and validates payload', async (t) => {
-  await connect()
-  t.after(async () => { await disconnect() })
   const a = await signupAndLogin(agent(), 'remindera')
   const b = await signupAndLogin(agent(), 'reminderb')
   t.after(async () => { await cleanupUsers([a.userId, b.userId]) })
@@ -44,8 +43,6 @@ test('reminder requires owned task and validates payload', async (t) => {
 })
 
 test('reminder mobile bearer auth works', async (t) => {
-  await connect()
-  t.after(async () => { await disconnect() })
   const client = agent()
   const email = uniqueEmail('remindermobile')
   const password = 'StrongPass123'

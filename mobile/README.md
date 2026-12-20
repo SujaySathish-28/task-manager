@@ -119,25 +119,26 @@ Device actions (open app, call, Todo, Tasks, settings)
 - `VoiceAssistantPhase`: `off` → `starting` → `listening` → `capturing` → `thinking` → `speaking` → `waitingForFollowUp` → `error`
 - `AssistantScreen`: UI (orb icon, status chip, push-to-talk, typed chat, confirmations)
 - Action engine maps LLM JSON output → `PendingDeviceAction` / `PendingVoiceConfirmation`
-- Cloud fallback: ElevenLabs path disabled by default; Piper TTS falls back to cloud (`_api.synthesizeSpeech`) until local verified
+- The production app wires `OnDeviceVoiceApi`, a fail-closed no-network stub, so the assistant can never fall back to the legacy cloud voice service
+- `VoiceAssistantController` uses local inference whenever `LocalModelManager` is configured; in the production app it is always configured
 
 ### Backend (Unchanged)
 
 - FastAPI + MongoDB for user data, tasks, reminders
-- Voice service (FastAPI) unchanged; only the mobile client shifted to local inference
-- ElevenLabs cloud TTS path: disabled by default, behind explicit opt-in
+- Voice service (FastAPI) unchanged; the mobile client no longer calls it for assistant chat or speech
 
 ### Build & Deployment
 
-- **Debug APK**: `flutter build apk --debug` — ~216 MB (includes openWakeWord ONNX assets + ONNX Runtime)
+- **Debug APK**: `flutter build apk --debug --target-platform android-arm64 --split-per-abi` — includes openWakeWord ONNX assets and ONNX Runtime
 - **Release**: ABI splits will be smaller; models stay outside APK, downloaded on demand
 - **Android config**: compileSdk 37, JVM 17, desugaring 2.1.4, `onnxruntime-android:1.20.0`
-- **Model paths**: `getApplicationSupportDirectory()/local_models/` (app-private, survives reinstalls)
+- **Model paths**: `getApplicationSupportDirectory()/local_models/` (app-private)
+- **Version**: 1.0.1+2
 
 ### Known Status
 
 - ✅ `flutter analyze --no-pub`: **0 errors**
-- ✅ `flutter test --no-pub`: **56/56 pass** (includes offline repository persistence/sync and notification id tests)
+- ✅ `flutter test --no-pub`: **79/79 pass** (includes offline repository persistence/sync, notification id, on-device controller, and fail-closed voice API tests)
 - ✅ **On-device verification** — On the connected arm64 phone, Whisper, Piper, and the GGUF LLM downloaded and verified on first use; typed and spoken commands were transcribed locally, answered by the local LLM, spoken by local Piper TTS, and device actions (open app, open Wi-Fi settings, call contact) executed. Calling a contact resolves it locally, asks for confirmation and phone permission, then opens the dialer and places the call.
 - ⚠️ **Offline assistant limits** — The local assistant handles device actions (open app, open system setting, find/call contact, uninstall app). Task, reminder, alarm, and to-do creation through the voice assistant remain unavailable offline and the assistant is prompted to say so; use the Tasks, Reminders, and Alarms screens for full offline management.
 - ⚠️ **ONNX Runtime JNI workaround** — `onnxruntime-android` 1.20.0's `libonnxruntime4j_jni.so` is patched in `android/app/src/main/jniLibs/<abi>/` to require symbol version `VERS_1.28.2` so it resolves against sherpa_onnx's bundled `libonnxruntime.so`. See `android/app/build.gradle.kts`.

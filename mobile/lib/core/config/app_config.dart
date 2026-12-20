@@ -30,5 +30,5 @@ class AppConfig {
   static const Duration voiceSpeechTimeout = Duration(seconds: 20);
   static const Duration wakeWordCaptureTimeout = Duration(seconds: 20);
   static const double wakeWordSensitivity = 0.5;
-  static const String appVersion = '1.0.0';
+  static const String appVersion = '1.0.1';
 }

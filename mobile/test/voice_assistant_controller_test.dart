@@ -7,7 +7,8 @@ import 'package:taskflow_mobile/core/utils/timezone_service.dart';
 import 'package:taskflow_mobile/features/assistant/data/local_model_manager.dart';
 import 'package:taskflow_mobile/features/assistant/data/voice_api.dart';
 import 'package:taskflow_mobile/features/assistant/data/voice_platform.dart';
-import 'package:taskflow_mobile/features/assistant/presentation/voice_assistant_controller.dart' as AssistantController;
+import 'package:taskflow_mobile/features/assistant/presentation/voice_assistant_controller.dart'
+    as AssistantController;
 
 AssistantProfile buildProfile({
   String wakeWordProfile = 'jarvis',
@@ -548,22 +549,17 @@ void main() {
       },
     );
 
-    test(
-      'cleanSpeechTranscript collapses repeated transcript words before display',
-      () async {
-        controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
-        await controller.initialize();
+    test('cleanSpeechTranscript collapses repeated transcript words before display', () async {
+      controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+      await controller.initialize();
 
-        await controller.pushToTalk();
-        platform.emit(
-          const VoiceTranscriptEvent('Open YouTube. Open YouTube.'),
-        );
-        await pumpEventQueue();
+      await controller.pushToTalk();
+      platform.emit(const VoiceTranscriptEvent('Open YouTube. Open YouTube.'));
+      await pumpEventQueue();
 
-        expect(api.chatCalls.single.transcript, 'Open YouTube.');
-        expect(controller.turns.first.text, 'Open YouTube.');
-      },
-    );
+      expect(api.chatCalls.single.transcript, 'Open YouTube.');
+      expect(controller.turns.first.text, 'Open YouTube.');
+    });
 
     test('stopListening clears the wake-word state', () async {
       controller.updateProfile(buildProfile());
@@ -691,10 +687,7 @@ void main() {
           AssistantController.DeviceConfirmationKind.call,
         );
         expect(controller.deviceConfirmation?.phoneNumber, '+91 98765 43210');
-        expect(
-          controller.turns.last.text,
-          contains('Should I call?'),
-        );
+        expect(controller.turns.last.text, contains('Should I call?'));
 
         await controller.confirmDeviceConfirmation();
 
@@ -746,33 +739,30 @@ void main() {
       },
     );
 
-    test(
-      'exact contact name wins over a phonetic neighbor',
-      () async {
-        platform.allContacts = const [
-          ContactCandidate(contactId: '1', name: 'Steven', number: '1111111111'),
-          ContactCandidate(contactId: '2', name: 'Stephen', number: '2222222222'),
-        ];
-        controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
-        await controller.initialize();
-        api.chatResult = const VoiceChatResult(
-          reply: 'Finding Stephen.',
-          pendingDeviceAction: PendingDeviceAction(
-            id: 'device-call',
-            action: 'initiate_call',
-            arguments: {'contact_name': 'Stephen'},
-            description: 'Find Stephen and prepare a call.',
-            requiresConfirmation: true,
-          ),
-        );
+    test('exact contact name wins over a phonetic neighbor', () async {
+      platform.allContacts = const [
+        ContactCandidate(contactId: '1', name: 'Steven', number: '1111111111'),
+        ContactCandidate(contactId: '2', name: 'Stephen', number: '2222222222'),
+      ];
+      controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+      await controller.initialize();
+      api.chatResult = const VoiceChatResult(
+        reply: 'Finding Stephen.',
+        pendingDeviceAction: PendingDeviceAction(
+          id: 'device-call',
+          action: 'initiate_call',
+          arguments: {'contact_name': 'Stephen'},
+          description: 'Find Stephen and prepare a call.',
+          requiresConfirmation: true,
+        ),
+      );
 
-        await controller.sendTextCommand('Call Stephen');
+      await controller.sendTextCommand('Call Stephen');
 
-        expect(controller.contactChoices, isNull);
-        expect(controller.deviceConfirmation?.name, 'Stephen');
-        expect(controller.deviceConfirmation?.phoneNumber, '2222222222');
-      },
-    );
+      expect(controller.contactChoices, isNull);
+      expect(controller.deviceConfirmation?.name, 'Stephen');
+      expect(controller.deviceConfirmation?.phoneNumber, '2222222222');
+    });
 
     test(
       'duplicate contact names are resolved before call confirmation',
@@ -841,33 +831,30 @@ void main() {
       },
     );
 
-    test(
-      'legacy duplicate contact names fall back to native search',
-      () async {
-        platform.contacts = const [
-          ContactCandidate(contactId: '1', name: 'Mom', number: '1111111111'),
-          ContactCandidate(contactId: '2', name: 'Mom', number: '2222222222'),
-        ];
-        controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
-        await controller.initialize();
-        api.chatResult = const VoiceChatResult(
-          reply: 'Finding Mom.',
-          pendingDeviceAction: PendingDeviceAction(
-            id: 'device-call',
-            action: 'initiate_call',
-            arguments: {'contact_name': 'Mom'},
-            description: 'Find Mom and prepare a call.',
-            requiresConfirmation: true,
-          ),
-        );
+    test('legacy duplicate contact names fall back to native search', () async {
+      platform.contacts = const [
+        ContactCandidate(contactId: '1', name: 'Mom', number: '1111111111'),
+        ContactCandidate(contactId: '2', name: 'Mom', number: '2222222222'),
+      ];
+      controller.updateProfile(buildProfile(voiceRepliesEnabled: false));
+      await controller.initialize();
+      api.chatResult = const VoiceChatResult(
+        reply: 'Finding Mom.',
+        pendingDeviceAction: PendingDeviceAction(
+          id: 'device-call',
+          action: 'initiate_call',
+          arguments: {'contact_name': 'Mom'},
+          description: 'Find Mom and prepare a call.',
+          requiresConfirmation: true,
+        ),
+      );
 
-        await controller.sendTextCommand('Call Mom');
+      await controller.sendTextCommand('Call Mom');
 
-        expect(platform.contactQueries, ['Mom']);
-        expect(controller.contactChoices?.forCalling, isTrue);
-        expect(controller.contactChoices?.contacts, hasLength(2));
-      },
-    );
+      expect(platform.contactQueries, ['Mom']);
+      expect(controller.contactChoices?.forCalling, isTrue);
+      expect(controller.contactChoices?.contacts, hasLength(2));
+    });
 
     test('missing contact is reported without opening the dialer', () async {
       platform.contacts = const [];
@@ -924,6 +911,31 @@ void main() {
         expect(controller.contactChoices, isNull);
       },
     );
+
+    test('on-device commands never fall back to the cloud voice API', () async {
+      final localApi = FakeVoiceApi();
+      final localController = AssistantController.VoiceAssistantController(
+        platform: platform,
+        api: localApi,
+        permissions: permissions,
+        timezoneService: FakeTimezoneService(),
+        modelManager: LocalModelManager(specs: const []),
+      );
+      addTearDown(localController.dispose);
+      localController.updateProfile(buildProfile());
+      await localController.initialize();
+
+      await localController.sendTextCommand('What can you do?');
+      await pumpEventQueue();
+
+      expect(localApi.chatCalls, isEmpty);
+      expect(localApi.spokenTexts, isEmpty);
+      expect(localController.error, contains('on-device language model'));
+      expect(
+        localController.phase,
+        AssistantController.VoiceAssistantPhase.off,
+      );
+    });
 
     test(
       'capture events with the same native capture id are processed once',

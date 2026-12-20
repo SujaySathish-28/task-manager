@@ -1,10 +1,12 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:taskflow_mobile/core/errors/api_exception.dart';
 import 'package:taskflow_mobile/features/assistant/data/contact_matcher.dart';
 import 'package:taskflow_mobile/features/assistant/data/local_intent_fast_path.dart';
 import 'package:taskflow_mobile/features/assistant/data/speech_audio_processor.dart';
 import 'package:taskflow_mobile/features/assistant/data/speech_transcript_cleaner.dart';
+import 'package:taskflow_mobile/features/assistant/data/voice_api.dart';
 import 'package:taskflow_mobile/features/assistant/data/voice_platform.dart';
 
 ContactCandidate contact(String id, String name, String number) =>
@@ -88,16 +90,10 @@ void main() {
     });
 
     test('preserves intentional double words and normal commands', () {
-      expect(
-        cleanSpeechTranscript('call Mom please'),
-        'call Mom please',
-      );
+      expect(cleanSpeechTranscript('call Mom please'), 'call Mom please');
       expect(cleanSpeechTranscript('no no'), 'no no');
       expect(cleanSpeechTranscript('very very good'), 'very very good');
-      expect(
-        cleanSpeechTranscript('Play Play by Sia'),
-        'Play Play by Sia',
-      );
+      expect(cleanSpeechTranscript('Play Play by Sia'), 'Play Play by Sia');
     });
 
     test('collapses token loops at three or more repetitions', () {
@@ -107,9 +103,7 @@ void main() {
 
   group('speech audio processor', () {
     Float32List silence(int samples, [double amplitude = 0]) =>
-        Float32List.fromList(
-          List<double>.filled(samples, amplitude),
-        );
+        Float32List.fromList(List<double>.filled(samples, amplitude));
 
     test('trims leading and trailing near-silence', () {
       const rate = 16000;
@@ -134,7 +128,10 @@ void main() {
       }
 
       final prepared = prepareSpeechSamples(samples, sampleRate: rate);
-      final peak = prepared.fold<double>(0, (m, s) => s.abs() > m ? s.abs() : m);
+      final peak = prepared.fold<double>(
+        0,
+        (m, s) => s.abs() > m ? s.abs() : m,
+      );
 
       expect(peak, greaterThan(0.01));
       expect(peak, lessThanOrEqualTo(1.0));
@@ -143,6 +140,24 @@ void main() {
     test('leaves silence-only audio unchanged', () {
       final samples = silence(16000);
       expect(prepareSpeechSamples(samples, sampleRate: 16000), same(samples));
+    });
+  });
+
+  group('on-device voice API', () {
+    test('fails closed instead of contacting a cloud voice service', () async {
+      const api = OnDeviceVoiceApi();
+      final chat = api.chat(
+        transcript: 'Open YouTube',
+        history: const [],
+        timezone: 'UTC',
+      );
+      final confirm = api.confirm('pending-1');
+      final speech = api.synthesizeSpeech('Hello');
+
+      await expectLater(chat, throwsA(isA<ApiException>()));
+      await expectLater(confirm, throwsA(isA<ApiException>()));
+      await expectLater(speech, throwsA(isA<ApiException>()));
+      api.close();
     });
   });
 

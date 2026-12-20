@@ -4,13 +4,15 @@ A full-stack MERN Task Manager with cookie-based authentication, independent sch
 
 ## 📲 Download the Android app (no emulator needed)
 
-**[Download Taskflow Mobile APK (arm64) →](https://github.com/SujaySathish-28/task-manager/releases/download/mobile-v1.0.0/Taskflow-Mobile.apk)**
+**[Download Taskflow Mobile APK (arm64, v1.0.1) →](https://github.com/SujaySathish-28/task-manager/releases/download/mobile-v1.0.1/Taskflow-Mobile.apk)**
 
-Open the link on your Android phone, download the APK, and allow installing from unknown apps when prompted. The APK is a debug build (so it can connect to your local HTTP API) configured for `http://10.55.3.75:5000/api` by default.
+Open the link on your Android phone, download the APK, and allow installing from unknown apps when prompted. The voice assistant and its models run fully on-device: tap **Continue offline** on the sign-in screen, then download the local models once from the **Assistant** screen (or let **Talk now** fetch them on first use). No voice server or cloud API is used.
+
+The task backend is optional. To sync tasks and reminders, start `server` and either sign in or enter your computer's LAN URL in the app's **Server** settings:
 
 1. Start the backend on your computer: `cd server && npm run dev`.
 2. Connect your phone and computer to the same Wi-Fi/hotspot.
-3. Open the app and sign in. If your computer's IP is different, tap the **Server** button on the sign-in screen and enter `http://<your-computer-ip>:5000/api`.
+3. If your computer's IP is different from `http://10.55.3.75:5000/api`, tap the **Server** button on the sign-in screen and enter `http://<your-computer-ip>:5000/api`.
 
 A stable mobile-internet connection alone is not enough for a LAN server: the phone must be able to reach the computer running `server`, or you must enter a deployed HTTPS backend URL in the app's **Server** settings.
 

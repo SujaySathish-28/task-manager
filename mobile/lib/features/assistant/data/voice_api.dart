@@ -129,26 +129,20 @@ class HttpVoiceApi implements VoiceApi {
     required String timezone,
     String? language,
   }) async {
-    final payload = await _postJson(
-      '/voice/chat',
-      {
-        'transcript': transcript,
-        'history': history,
-        'timezone': timezone,
-        if (language != null && language.isNotEmpty) 'language': language,
-      },
-      timeout: AppConfig.voiceChatTimeout,
-    );
+    final payload = await _postJson('/voice/chat', {
+      'transcript': transcript,
+      'history': history,
+      'timezone': timezone,
+      if (language != null && language.isNotEmpty) 'language': language,
+    }, timeout: AppConfig.voiceChatTimeout);
     return _chatResult(payload);
   }
 
   @override
   Future<VoiceChatResult> confirm(String pendingId) async {
-    final payload = await _postJson(
-      '/voice/chat/confirm',
-      {'id': pendingId},
-      timeout: AppConfig.voiceChatTimeout,
-    );
+    final payload = await _postJson('/voice/chat/confirm', {
+      'id': pendingId,
+    }, timeout: AppConfig.voiceChatTimeout);
     return _chatResult(payload, allowMissingPending: true);
   }
 
@@ -247,7 +241,9 @@ class HttpVoiceApi implements VoiceApi {
     }
     final decoded = _decodeJson(response.bodyBytes);
     if (decoded == null) {
-      throw const ApiException('The voice service returned an unexpected response.');
+      throw const ApiException(
+        'The voice service returned an unexpected response.',
+      );
     }
     return decoded;
   }
@@ -257,10 +253,13 @@ class HttpVoiceApi implements VoiceApi {
     bool allowMissingPending = false,
   }) {
     if (payload['success'] == false) {
-      throw ApiException(_messageFrom(payload) ?? 'The assistant could not answer.');
+      throw ApiException(
+        _messageFrom(payload) ?? 'The assistant could not answer.',
+      );
     }
     final data = responseData(payload);
-    final reply = data['reply']?.toString().trim() ??
+    final reply =
+        data['reply']?.toString().trim() ??
         payload['message']?.toString().trim() ??
         '';
     if (reply.isEmpty) {
@@ -349,6 +348,43 @@ class HttpVoiceApi implements VoiceApi {
 
   @override
   void close() => _httpClient.close();
+}
+
+/// No-network voice API used by the mobile app's fully on-device assistant.
+///
+/// The production app always wires a [LocalModelManager] and never depends on
+/// the legacy HTTP/cloud voice service. Keeping this fail-closed stub ensures
+/// no code path can silently fall back to a remote assistant.
+class OnDeviceVoiceApi implements VoiceApi {
+  const OnDeviceVoiceApi();
+
+  static const ApiException _unavailable = ApiException(
+    'The assistant runs fully on this device. Download its models from the '
+    'Assistant screen and try again.',
+  );
+
+  @override
+  Future<VoiceChatResult> chat({
+    required String transcript,
+    required List<Map<String, String>> history,
+    required String timezone,
+    String? language,
+  }) async {
+    throw _unavailable;
+  }
+
+  @override
+  Future<VoiceChatResult> confirm(String pendingId) async {
+    throw _unavailable;
+  }
+
+  @override
+  Future<VoiceAudio> synthesizeSpeech(String text, {String? language}) async {
+    throw _unavailable;
+  }
+
+  @override
+  void close() {}
 }
 
 /// Trim text to the voice-service TTS limit without cutting mid-sentence when

@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:material_ui/material_ui.dart';
@@ -61,7 +61,7 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
   late final AlarmController _alarmController;
   late final DashboardRepository _dashboardRepository;
   late final NotificationService _notificationService;
-  late final HttpVoiceApi _voiceApi;
+  late final OnDeviceVoiceApi _voiceApi;
   late final VoiceAssistantController _voiceController;
   late final OfflineStore _offlineStore;
   late final OfflineSyncService _offlineSync;
@@ -108,23 +108,23 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
       _reminderRepository,
       _notificationService,
     );
-    _alarmController = AlarmController(LocalAlarmRepository(_notificationService));
+    _alarmController = AlarmController(
+      LocalAlarmRepository(_notificationService),
+    );
     _dashboardRepository = HttpDashboardRepository(_apiClient);
 
-    _voiceApi = HttpVoiceApi(
-      baseUrl: _deriveVoiceApiUrl(_serverConfig.apiBaseUrl),
-      tokenProvider: _tokenStore.read,
-    );
-    _voiceController = VoiceAssistantController(
-      platform: MethodChannelVoicePlatform(),
-      api: _voiceApi,
-      permissions: PermissionHandlerVoicePermissions(),
-      modelManager: _localModelManager,
-    )..refreshModelStatus()..attachOfflineSync(_offlineSync);
-
-    _voiceApi.onUnauthorized = () {
-      unawaited(_authController.handleUnauthorized());
-    };
+    // The assistant is fully on-device; never construct the legacy HTTP voice
+    // client or point it at the old voice-service gateway.
+    _voiceApi = const OnDeviceVoiceApi();
+    _voiceController =
+        VoiceAssistantController(
+            platform: MethodChannelVoicePlatform(),
+            api: _voiceApi,
+            permissions: PermissionHandlerVoicePermissions(),
+            modelManager: _localModelManager,
+          )
+          ..refreshModelStatus()
+          ..attachOfflineSync(_offlineSync);
 
     _apiClient.onUnauthorized = _authController.handleUnauthorized;
     _authController.addListener(_handleAuthChanged);
@@ -138,7 +138,9 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
 
   Future<void> _bootstrapNotifications() async {
     try {
-      await _notificationService.initialize(apiBaseUrl: _serverConfig.apiBaseUrl);
+      await _notificationService.initialize(
+        apiBaseUrl: _serverConfig.apiBaseUrl,
+      );
       await _notificationService.rescheduleAllAlarms();
     } catch (_) {
       // Notification setup is best effort and must not block app startup.
@@ -148,9 +150,10 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
   Future<void> _replayOfflineChanges() async {
     try {
       final data = await _offlineStore.read();
-      final hasQueued = ['tasks', 'reminders'].any(
-        (key) => offlineSectionQueue(offlineSection(data, key)).isNotEmpty,
-      );
+      final hasQueued = [
+        'tasks',
+        'reminders',
+      ].any((key) => offlineSectionQueue(offlineSection(data, key)).isNotEmpty);
       if (!hasQueued) return;
       final synced = await _offlineSync.syncAll();
       if (!synced) return;
@@ -187,18 +190,7 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
 
   void _handleServerConfigChanged() {
     _apiClient.updateBaseUrl(_serverConfig.apiBaseUrl);
-    _voiceApi.updateBaseUrl(_deriveVoiceApiUrl(_serverConfig.apiBaseUrl));
     unawaited(_notificationService.updateApiBaseUrl(_serverConfig.apiBaseUrl));
-  }
-
-  String _deriveVoiceApiUrl(String apiBaseUrl) {
-    final uri = Uri.tryParse(apiBaseUrl);
-    if (uri != null && uri.host.isNotEmpty && uri.port == 5000) {
-      return uri
-          .replace(port: 8001, path: '', query: null, fragment: null)
-          .toString();
-    }
-    return AppConfig.voiceApiUrl;
   }
 
   void _handleAssistantProfileChanged() {
@@ -241,7 +233,9 @@ class _TaskflowBootstrapState extends State<TaskflowBootstrap> {
           value: _localModelManager,
         ),
         ChangeNotifierProvider<TaskController>.value(value: _taskController),
-        ChangeNotifierProvider<ReminderController>.value(value: _reminderController),
+        ChangeNotifierProvider<ReminderController>.value(
+          value: _reminderController,
+        ),
         ChangeNotifierProvider<AlarmController>.value(value: _alarmController),
         Provider<DashboardRepository>.value(value: _dashboardRepository),
         ChangeNotifierProvider<OfflineSyncService>.value(value: _offlineSync),

@@ -3,7 +3,7 @@ name: taskflow_mobile
 description: "Taskflow's AI-powered Android assistant and task manager."
 publish_to: 'none'
 
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: ^3.14.2

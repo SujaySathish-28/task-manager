@@ -9,7 +9,7 @@ there is no access key, no cloud call, and no first-run training/download.
 
 | Area | Before (Porcupine) | After (openWakeWord) |
 |---|---|---|
-| Engine | `ai.picovoice:porcupine-android:4.0.2` | `com.microsoft.onnxruntime:onnxruntime-android:1.20.0` |
+| Engine | `ai.picovoice:porcupine-android:4.0.2` | `com.microsoft.onnxruntime:onnxruntime-android:1.28.0` |
 | Built-in keyword | `jarvis` only | `Hey Jarvis` only |
 | Other profiles | `magnus`, `nova`, `friday`, `athena` trained once on-device | Not bundled; requests are normalized to Jarvis |
 | Credentials | `PORCUPINE_ACCESS_KEY` required for custom profiles | None; nothing to configure |
@@ -87,9 +87,20 @@ There is no new key or environment variable.
 - `--dart-define=PORCUPINE_ACCESS_KEY=…` is gone; remove it from local scripts
   and CI.
 - Only the existing `API_BASE_URL` and `VOICE_API_URL` defines are needed.
-- Android dependency: `com.microsoft.onnxruntime:onnxruntime-android:1.20.0`
-  (minSdk 21, no telemetry provider, no extra permissions). It requires JDK 17
-  for the Gradle build, already a project prerequisite.
+- Android dependency: `com.microsoft.onnxruntime:onnxruntime-android:1.28.0`
+  (no telemetry provider, no extra permissions). It requires JDK 17 for the
+  Gradle build, already a project prerequisite.
+- **ONNX Runtime native packaging:** `sherpa_onnx` already bundles
+  `libonnxruntime.so` 1.28.2 (exporting `VERS_1.28.2` symbols), so Gradle's
+  `pickFirsts` keeps that runtime while the ONNX Runtime Java API and JNI
+  bridge come from `onnxruntime-android:1.28.0`. The AAR's JNI libraries are
+  copied to `src/main/jniLibs/<abi>/` with their required symbol version
+  patched to `VERS_1.28.2`. The 1.28.0 JNI libraries keep 16 KB (`0x4000`)
+  LOAD alignment, required on Android 15/16 devices with 16 KB pages; the
+  older 1.20.0 JNI libraries used 4 KB alignment and could fail to load with
+  `UnsatisfiedLinkError`. Native init/inference failures are caught as
+  `Throwable` and surfaced as `wakeWordUnavailable` /
+  `wakeWordInferenceFailed` instead of leaving the service stuck.
 - Release builds can use ABI splits or `ndk.abiFilters` to trim the three
   packaged ONNX Runtime ABIs.
 

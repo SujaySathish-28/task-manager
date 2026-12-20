@@ -131,9 +131,9 @@ Device actions (open app, call, Todo, Tasks, settings)
 
 - **Debug APK**: `flutter build apk --debug --target-platform android-arm64 --split-per-abi` — includes openWakeWord ONNX assets and ONNX Runtime
 - **Release**: ABI splits will be smaller; models stay outside APK, downloaded on demand
-- **Android config**: compileSdk 37, JVM 17, desugaring 2.1.4, `onnxruntime-android:1.20.0`
+- **Android config**: compileSdk 37, JVM 17, desugaring 2.1.4, `onnxruntime-android:1.28.0`
 - **Model paths**: `getApplicationSupportDirectory()/local_models/` (app-private)
-- **Version**: 1.0.1+2
+- **Version**: 1.0.2+3
 
 ### Known Status
 
@@ -141,7 +141,8 @@ Device actions (open app, call, Todo, Tasks, settings)
 - ✅ `flutter test --no-pub`: **79/79 pass** (includes offline repository persistence/sync, notification id, on-device controller, and fail-closed voice API tests)
 - ✅ **On-device verification** — On the connected arm64 phone, Whisper, Piper, and the GGUF LLM downloaded and verified on first use; typed and spoken commands were transcribed locally, answered by the local LLM, spoken by local Piper TTS, and device actions (open app, open Wi-Fi settings, call contact) executed. Calling a contact resolves it locally, asks for confirmation and phone permission, then opens the dialer and places the call.
 - ⚠️ **Offline assistant limits** — The local assistant handles device actions (open app, open system setting, find/call contact, uninstall app). Task, reminder, alarm, and to-do creation through the voice assistant remain unavailable offline and the assistant is prompted to say so; use the Tasks, Reminders, and Alarms screens for full offline management.
-- ⚠️ **ONNX Runtime JNI workaround** — `onnxruntime-android` 1.20.0's `libonnxruntime4j_jni.so` is patched in `android/app/src/main/jniLibs/<abi>/` to require symbol version `VERS_1.28.2` so it resolves against sherpa_onnx's bundled `libonnxruntime.so`. See `android/app/build.gradle.kts`.
+- ⚠️ **16 KB page support** — wake-word ONNX Runtime classes now use the 1.28.0 AAR and its 16 KB-aligned JNI libraries, fixing wake-word startup failures on Android 15/16 devices with 16 KB pages. Native init errors are surfaced as an actionable message instead of leaving the service stuck.
+- ⚠️ **ONNX Runtime JNI workaround** — `onnxruntime-android` 1.28.0's 16 KB-aligned `libonnxruntime4j_jni.so` is patched in `android/app/src/main/jniLibs/<abi>/` to require symbol version `VERS_1.28.2` so it resolves against sherpa_onnx's bundled `libonnxruntime.so`. Using the 1.28.0 JNI libraries avoids 4 KB-alignment load failures on 16 KB-page Android 15/16 devices. See `android/app/build.gradle.kts`.
 
 ### Troubleshooting
 

@@ -41,14 +41,14 @@ android {
     packaging {
         jniLibs {
             // sherpa_onnx bundles its own libonnxruntime.so (1.28.2) and the
-            // explicit onnxruntime-android dependency ships one too (1.20.0).
+            // explicit onnxruntime-android dependency ships one too (1.28.0).
             // The Java ONNX Runtime API used by OpenWakeWordEngine comes from
-            // the 1.20.0 AAR, while sherpa's newer runtime is kept because
+            // the 1.28.0 AAR, while sherpa's newer runtime is kept because
             // sherpa_onnx requires it. The copies under src/main/jniLibs are
-            // the AAR's JNI libraries retargeted to ELF symbol version
-            // VERS_1.28.2 so they resolve against the bundled runtime.
+            // the AAR's 16 KB-aligned JNI libraries retargeted to ELF symbol
+            // version VERS_1.28.2 so they resolve against the bundled runtime.
             // Keep the sherpa-bundled native library: sherpa's JNI code is
-            // compiled against it, and the 1.20.0 Java bindings remain
+            // compiled against it, and the 1.28.0 Java bindings remain
             // compatible through ONNX Runtime's stable C API.
             pickFirsts += "**/libonnxruntime.so"
             pickFirsts += "**/libonnxruntime4j_jni.so"
@@ -64,7 +64,7 @@ kotlin {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
 }
 
 flutter {

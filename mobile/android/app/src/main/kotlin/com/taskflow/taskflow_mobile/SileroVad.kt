@@ -82,7 +82,7 @@ internal class SileroVad private constructor(
                     }
                 }
             }
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             Log.w(TAG, "Silero VAD inference failed (${error.javaClass.simpleName})")
             null
         }
@@ -239,7 +239,7 @@ internal class SileroVad private constructor(
                     hShape = hShape,
                     cShape = cShape,
                 )
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 Log.w(TAG, "Silero VAD unavailable (${error.javaClass.simpleName})")
                 try {
                     session?.close()

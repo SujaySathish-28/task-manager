@@ -133,7 +133,7 @@ internal class OpenWakeWordEngine(
                 }
             } catch (error: WakeWordException) {
                 failOnWorker(generation, error.code, error.message)
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 if (isRunning && runGeneration == generation) {
                     Log.w(TAG, "Wake-word engine stopped (${error.javaClass.simpleName})")
                     failOnWorker(
@@ -209,7 +209,8 @@ internal class OpenWakeWordEngine(
     private fun loadModels() {
         val env = try {
             OrtEnvironment.getEnvironment()
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
+            Log.w(TAG, "ONNX Runtime unavailable (${error.javaClass.simpleName}: ${error.message})")
             throw WakeWordException(
                 "wakeWordUnavailable",
                 "The on-device wake-word engine could not start. Reinstall Taskflow and try again.",
@@ -220,7 +221,8 @@ internal class OpenWakeWordEngine(
                 setIntraOpNumThreads(1)
                 setInterOpNumThreads(1)
             }
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
+            Log.w(TAG, "ONNX Runtime session options failed (${error.javaClass.simpleName})")
             throw WakeWordException(
                 "wakeWordUnavailable",
                 "The on-device wake-word engine could not start. Reinstall Taskflow and try again.",
@@ -237,14 +239,17 @@ internal class OpenWakeWordEngine(
             melSpecInputName = melSpec.inputNames.firstOrNull() ?: "input"
             embeddingInputName = embedding.inputNames.firstOrNull() ?: "input_1"
             wakeWordInputName = wakeWord.inputNames.firstOrNull() ?: "input"
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             closeSession(melSpecSession)
             closeSession(embeddingSession)
             closeSession(wakeWordSession)
             melSpecSession = null
             embeddingSession = null
             wakeWordSession = null
-            Log.w(TAG, "Could not load openWakeWord assets (${error.javaClass.simpleName})")
+            Log.w(
+                TAG,
+                "Could not load openWakeWord assets (${error.javaClass.simpleName}: ${error.message})",
+            )
             if (error is WakeWordException) throw error
             throw WakeWordException(
                 "wakeWordUnavailable",
@@ -386,7 +391,7 @@ internal class OpenWakeWordEngine(
         if (rawTotalWritten < FRAME_SAMPLES + MEL_CONTEXT_SAMPLES) return
 
         val audioSlice = getLastNSamples(FRAME_SAMPLES + MEL_CONTEXT_SAMPLES)
-        val newMelFrames = computeMelSpectrogram(audioSlice) ?: return
+        val newMelFrames = computeMelSpectrogram(audioSlice)
         for (melFrame in newMelFrames) melBuffer.addLast(melFrame)
         while (melBuffer.size > MEL_BUFFER_MAX) melBuffer.removeFirst()
 
@@ -395,7 +400,7 @@ internal class OpenWakeWordEngine(
             for (i in (melBuffer.size - MEL_WINDOW_FRAMES) until melBuffer.size) {
                 melWindow.add(melBuffer[i])
             }
-            val embedding = computeEmbedding(melWindow) ?: return
+            val embedding = computeEmbedding(melWindow)
             featureBuffer.addLast(embedding)
             while (featureBuffer.size > FEATURE_BUFFER_MAX) featureBuffer.removeFirst()
         }
@@ -431,9 +436,9 @@ internal class OpenWakeWordEngine(
         return result
     }
 
-    private fun computeMelSpectrogram(audio: FloatArray): List<FloatArray>? {
-        val env = ortEnv ?: return null
-        val session = melSpecSession ?: return null
+    private fun computeMelSpectrogram(audio: FloatArray): List<FloatArray> {
+        val env = ortEnv ?: throw inferenceFailure("mel")
+        val session = melSpecSession ?: throw inferenceFailure("mel")
         return try {
             OnnxTensor.createTensor(
                 env,
@@ -443,7 +448,7 @@ internal class OpenWakeWordEngine(
                 session.run(mapOf(melSpecInputName to input)).use { output ->
                     val tensor = output[0] as OnnxTensor
                     val shape = tensor.info.shape
-                    if (shape.size < 2) return null
+                    if (shape.size < 2) throw inferenceFailure("mel")
                     val numBins = shape[shape.size - 1].toInt()
                     val numFrames = shape[shape.size - 2].toInt()
                     val flat = tensor.floatBuffer
@@ -458,15 +463,17 @@ internal class OpenWakeWordEngine(
                     }
                 }
             }
-        } catch (error: Exception) {
+        } catch (error: WakeWordException) {
+            throw error
+        } catch (error: Throwable) {
             Log.w(TAG, "Mel spectrogram inference failed (${error.javaClass.simpleName})")
-            null
+            throw inferenceFailure("mel")
         }
     }
 
-    private fun computeEmbedding(melWindow: List<FloatArray>): FloatArray? {
-        val env = ortEnv ?: return null
-        val session = embeddingSession ?: return null
+    private fun computeEmbedding(melWindow: List<FloatArray>): FloatArray {
+        val env = ortEnv ?: throw inferenceFailure("embedding")
+        val session = embeddingSession ?: throw inferenceFailure("embedding")
         return try {
             val flatData = FloatArray(MEL_WINDOW_FRAMES * MEL_BINS)
             for (i in 0 until MEL_WINDOW_FRAMES) {
@@ -482,15 +489,15 @@ internal class OpenWakeWordEngine(
                     FloatArray(EMBEDDING_DIM) { buffer.get(it) }
                 }
             }
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             Log.w(TAG, "Embedding inference failed (${error.javaClass.simpleName})")
-            null
+            throw inferenceFailure("embedding")
         }
     }
 
     private fun runWakeWordModel(features: List<FloatArray>): Float {
-        val env = ortEnv ?: return 0f
-        val session = wakeWordSession ?: return 0f
+        val env = ortEnv ?: throw inferenceFailure("wake")
+        val session = wakeWordSession ?: throw inferenceFailure("wake")
         return try {
             val flatData = FloatArray(FEATURE_WINDOW * EMBEDDING_DIM)
             for (i in 0 until FEATURE_WINDOW) {
@@ -505,11 +512,16 @@ internal class OpenWakeWordEngine(
                     (output[0] as OnnxTensor).floatBuffer.get(0)
                 }
             }
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             Log.w(TAG, "Wake-word inference failed (${error.javaClass.simpleName})")
-            0f
+            throw inferenceFailure("wake")
         }
     }
+
+    private fun inferenceFailure(stage: String) = WakeWordException(
+        "wakeWordInferenceFailed",
+        "On-device wake-word detection failed ($stage). Stop and start wake-word listening to try again.",
+    )
 
     companion object {
         private const val TAG = "OpenWakeWordEngine"

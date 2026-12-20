@@ -347,6 +347,7 @@ class AssistantService : Service() {
             prefs.edit().putBoolean(KEY_ENABLED, false).apply()
         }
         isStopping = true
+        continuous = false
         sessionGeneration++
         mainHandler.removeCallbacksAndMessages(null)
         awaitingGreeting = false
@@ -370,8 +371,20 @@ class AssistantService : Service() {
     }
 
     private fun failWithoutForeground(code: String, message: String) {
+        isStopping = true
+        continuous = false
+        turnActive = false
         AssistantBridge.sendEvent(
             mapOf("type" to "speechError", "code" to code, "message" to message),
+        )
+        AssistantBridge.sendEvent(
+            mapOf(
+                "type" to "state",
+                "state" to STATE_IDLE,
+                "continuous" to false,
+                "profileId" to profileId,
+                "keyword" to keyword,
+            ),
         )
         AssistantNotifications.postStatus(
             this,
@@ -385,6 +398,7 @@ class AssistantService : Service() {
     private fun failAndStop(code: String, message: String, clearEnabled: Boolean) {
         if (isStopping) return
         isStopping = true
+        continuous = false
         if (clearEnabled) {
             prefs.edit().putBoolean(KEY_ENABLED, false).apply()
         }
@@ -487,7 +501,7 @@ class AssistantService : Service() {
                         )
                         releaseWakeWordEngine()
                         failAndStop(error.code, error.message, clearEnabled = true)
-                    } catch (error: Exception) {
+                    } catch (error: Throwable) {
                         Log.w(TAG, "Wake-word startup failed (${error.javaClass.simpleName})")
                         releaseWakeWordEngine()
                         failAndStop(
@@ -501,7 +515,7 @@ class AssistantService : Service() {
                 onWakeWordInitializationFailure(generation, error.code, error.message)
             } catch (error: OpenWakeWordEngine.WakeWordException) {
                 onWakeWordInitializationFailure(generation, error.code, error.message)
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 Log.w(TAG, "Wake-word startup failed (${error.javaClass.simpleName})")
                 onWakeWordInitializationFailure(
                     generation,
@@ -1131,7 +1145,7 @@ class AssistantService : Service() {
                         ),
                     )
                     failAndStop(error.code, error.message, clearEnabled = true)
-                } catch (error: Exception) {
+                } catch (error: Throwable) {
                     Log.w(TAG, "Wake-word resume failed (${error.javaClass.simpleName})")
                     failAndStop(
                         "wakeWordStartFailed",

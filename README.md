@@ -4,7 +4,7 @@ A full-stack MERN Task Manager with cookie-based authentication, independent sch
 
 ## 📲 Download the Android app (no emulator needed)
 
-**[Download Taskflow Mobile APK (arm64, v1.0.1) →](https://github.com/SujaySathish-28/task-manager/releases/download/mobile-v1.0.1/Taskflow-Mobile.apk)**
+**[Download Taskflow Mobile APK (arm64, v1.0.2) →](https://github.com/SujaySathish-28/task-manager/releases/download/mobile-v1.0.2/Taskflow-Mobile.apk)**
 
 Open the link on your Android phone, download the APK, and allow installing from unknown apps when prompted. The voice assistant and its models run fully on-device: tap **Continue offline** on the sign-in screen, then download the local models once from the **Assistant** screen (or let **Talk now** fetch them on first use). No voice server or cloud API is used.
 

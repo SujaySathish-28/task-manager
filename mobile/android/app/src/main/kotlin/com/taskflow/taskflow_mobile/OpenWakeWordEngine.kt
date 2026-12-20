@@ -68,6 +68,8 @@ internal class OpenWakeWordEngine(
     private var onDetected: (() -> Unit)? = null
     private var onError: ((String, String) -> Unit)? = null
     private var lastDetectionTime = 0L
+    private var windowMaxScore = 0f
+    private var lastScoreLogAt = 0L
 
     init {
         loadModels()
@@ -375,6 +377,8 @@ internal class OpenWakeWordEngine(
         rawWritePos = 0
         rawTotalWritten = 0L
         predictionCount = 0
+        windowMaxScore = 0f
+        lastScoreLogAt = 0L
 
         melBuffer.clear()
         repeat(MEL_WINDOW_FRAMES) { melBuffer.addLast(FloatArray(MEL_BINS) { 1f }) }
@@ -414,9 +418,16 @@ internal class OpenWakeWordEngine(
             features.add(featureBuffer[i])
         }
         val score = runWakeWordModel(features)
+        if (score > windowMaxScore) windowMaxScore = score
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastScoreLogAt >= 1_000L) {
+            Log.d(TAG, "max wake score=${"%.3f".format(windowMaxScore)} threshold=$threshold")
+            windowMaxScore = 0f
+            lastScoreLogAt = now
+        }
         if (score < threshold) return
 
-        val now = android.os.SystemClock.elapsedRealtime()
+        Log.i(TAG, "Wake word detected (score=${"%.3f".format(score)}, threshold=$threshold)")
         if (now - lastDetectionTime < debounceMs) return
         lastDetectionTime = now
         val callback = onDetected ?: return

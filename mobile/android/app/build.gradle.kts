@@ -46,7 +46,9 @@ android {
             // the 1.28.0 AAR, while sherpa's newer runtime is kept because
             // sherpa_onnx requires it. The copies under src/main/jniLibs are
             // the AAR's 16 KB-aligned JNI libraries retargeted to ELF symbol
-            // version VERS_1.28.2 so they resolve against the bundled runtime.
+            // version VERS_1.28.2 (both the version-need name and its vna_hash
+            // 0x027bfe82 in .gnu.version_r) so they resolve against the
+            // bundled runtime.
             // Keep the sherpa-bundled native library: sherpa's JNI code is
             // compiled against it, and the 1.28.0 Java bindings remain
             // compatible through ONNX Runtime's stable C API.

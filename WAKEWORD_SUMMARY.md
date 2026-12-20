@@ -41,8 +41,9 @@ AssistantService (foreground microphone service)
 - `OpenWakeWordEngine.kt` is a minimal, session-reusing adaptation of the
   openWakeWord streaming pipeline and its Apache-2.0 Android ports. Models are
   loaded once, reused across turns, and fully released when listening stops.
-- Audio never leaves the device. Only the final transcript is sent to the
-  voice-service later in the existing pipeline.
+- Audio never leaves the device. Wake detection, speech recognition, the
+  local LLM, and Piper speech synthesis all run on-device; no audio or
+  transcript is uploaded.
 - The wake engine and `SpeechRecognizer` never hold the microphone at the same
   time: on detection the service stops the engine (which stops/releases its
   `AudioRecord`), waits 250 ms, then starts speech capture. After the turn it
@@ -94,12 +95,21 @@ There is no new key or environment variable.
   `libonnxruntime.so` 1.28.2 (exporting `VERS_1.28.2` symbols), so Gradle's
   `pickFirsts` keeps that runtime while the ONNX Runtime Java API and JNI
   bridge come from `onnxruntime-android:1.28.0`. The AAR's JNI libraries are
-  copied to `src/main/jniLibs/<abi>/` with their required symbol version
-  patched to `VERS_1.28.2`. The 1.28.0 JNI libraries keep 16 KB (`0x4000`)
-  LOAD alignment, required on Android 15/16 devices with 16 KB pages; the
-  older 1.20.0 JNI libraries used 4 KB alignment and could fail to load with
-  `UnsatisfiedLinkError`. Native init/inference failures are caught as
-  `Throwable` and surfaced as `wakeWordUnavailable` /
+  copied to `src/main/jniLibs/<abi>/` and their ELF version-need entries are
+  retargeted from `VERS_1.28.0` to `VERS_1.28.2`. Retargeting the version
+  name string alone is not enough: ELF loaders also check the `vna_hash`
+  field in `.gnu.version_r`, which must equal the GNU symbol-version hash of
+  the version name. The 1.28.2 runtime defines `VERS_1.28.2` with hash
+  `0x027bfe82`, while the 1.28.0 JNI libraries originally carried
+  `VERS_1.28.0`'s hash (`0x027bfe80`). Leaving the old hash made `dlopen`
+  fail to resolve `OrtGetApiBase`, causing `UnsatisfiedLinkError` at runtime
+  on all Android versions. All four ABI libraries (arm64-v8a, armeabi-v7a,
+  x86, x86_64) are patched to `vna_hash = 0x027bfe82` (ELF64 for 64-bit
+  ABIs, ELF32 for 32-bit ABIs). The 1.28.0 JNI libraries keep 16 KB
+  (`0x4000`) LOAD alignment, required on Android 15/16 devices with 16 KB
+  pages; the older 1.20.0 JNI libraries used 4 KB alignment and could fail to
+  load with `UnsatisfiedLinkError`. Native init/inference failures are caught
+  as `Throwable` and surfaced as `wakeWordUnavailable` /
   `wakeWordInferenceFailed` instead of leaving the service stuck.
 - Release builds can use ABI splits or `ndk.abiFilters` to trim the three
   packaged ONNX Runtime ABIs.

@@ -993,6 +993,53 @@ void main() {
     );
 
     test(
+      'audio captured after native transcribing state still starts the turn',
+      () async {
+        final localController = AssistantController.VoiceAssistantController(
+          platform: platform,
+          api: api,
+          permissions: permissions,
+          timezoneService: FakeTimezoneService(),
+          modelManager: LocalModelManager(specs: const []),
+        );
+        addTearDown(localController.dispose);
+        localController.updateProfile(buildProfile());
+        await localController.initialize();
+
+        // Android emits the runtime state change before the audioCaptured
+        // event, which moves the controller phase to thinking/transcribing.
+        platform.emit(
+          const VoiceStateEvent(
+            state: VoiceRuntimeState.thinking,
+            continuous: false,
+            pipelineState: LocalPipelineState.transcribing,
+          ),
+        );
+        await pumpEventQueue();
+        expect(
+          localController.phase,
+          AssistantController.VoiceAssistantPhase.thinking,
+        );
+
+        platform.emit(
+          const VoiceAudioCapturedEvent(
+            path: '',
+            durationMs: 0,
+            sampleRate: 16000,
+            captureId: '8:1',
+          ),
+        );
+        await pumpEventQueue();
+
+        expect(
+          localController.error,
+          'The recording was not saved. Please try again.',
+        );
+        expect(platform.calls, contains('finishTurn'));
+      },
+    );
+
+    test(
       'uninstall_application confirms locally then opens Android prompt',
       () async {
         platform.uninstallApp = const DeviceAppInfo(

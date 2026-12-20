@@ -579,7 +579,11 @@ class AssistantService : Service() {
 
     private fun thresholdForSensitivity(value: Float): Float {
         val clamped = value.coerceIn(0.1f, 0.9f)
-        return (0.5f + (0.5f - clamped) * 0.4f).coerceIn(0.25f, 0.75f)
+        // The bundled Hey Jarvis model is calibrated around 0.5, but real
+        // phone microphones (handheld distance, accents, mobile mic processing)
+        // often peak lower than desk/laptop recordings. A 0.3 default keeps
+        // false triggers low while catching normal handheld speech.
+        return (0.3f + (0.5f - clamped) * 0.4f).coerceIn(0.2f, 0.5f)
     }
 
     private fun onWakeWordDetected() {

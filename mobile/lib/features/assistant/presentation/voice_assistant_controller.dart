@@ -1039,9 +1039,10 @@ class VoiceAssistantController extends ChangeNotifier {
         _processedCaptureIds.remove(_processedCaptureIds.first);
       }
     }
-    if (_sending ||
-        _phase == VoiceAssistantPhase.thinking ||
-        _phase == VoiceAssistantPhase.speaking) {
+    // Native sends the state transition to transcribing before emitting
+    // audioCaptured, so `_phase` may already be `thinking` here. Only skip if
+    // another turn is actively being processed (e.g. a typed command).
+    if (_sending || _phase == VoiceAssistantPhase.speaking) {
       unawaited(_deleteTemporaryAudio(path));
       return;
     }

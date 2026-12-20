@@ -133,16 +133,18 @@ Device actions (open app, call, Todo, Tasks, settings)
 - **Release**: ABI splits will be smaller; models stay outside APK, downloaded on demand
 - **Android config**: compileSdk 37, JVM 17, desugaring 2.1.4, `onnxruntime-android:1.28.0`
 - **Model paths**: `getApplicationSupportDirectory()/local_models/` (app-private)
-- **Version**: 1.0.2+3
+- **Version**: 1.0.3+4
 
 ### Known Status
 
 - ✅ `flutter analyze --no-pub`: **0 errors**
-- ✅ `flutter test --no-pub`: **79/79 pass** (includes offline repository persistence/sync, notification id, on-device controller, and fail-closed voice API tests)
+- ✅ `flutter test --no-pub`: **80/80 pass** (includes offline repository persistence/sync, notification id, on-device controller, and fail-closed voice API tests)
 - ✅ **On-device verification** — On the connected arm64 phone, Whisper, Piper, and the GGUF LLM downloaded and verified on first use; typed and spoken commands were transcribed locally, answered by the local LLM, spoken by local Piper TTS, and device actions (open app, open Wi-Fi settings, call contact) executed. Calling a contact resolves it locally, asks for confirmation and phone permission, then opens the dialer and places the call.
 - ⚠️ **Offline assistant limits** — The local assistant handles device actions (open app, open system setting, find/call contact, uninstall app). Task, reminder, alarm, and to-do creation through the voice assistant remain unavailable offline and the assistant is prompted to say so; use the Tasks, Reminders, and Alarms screens for full offline management.
 - ⚠️ **16 KB page support** — wake-word ONNX Runtime classes now use the 1.28.0 AAR and its 16 KB-aligned JNI libraries, fixing wake-word startup failures on Android 15/16 devices with 16 KB pages. Native init errors are surfaced as an actionable message instead of leaving the service stuck.
-- ⚠️ **ONNX Runtime JNI workaround** — `onnxruntime-android` 1.28.0's 16 KB-aligned `libonnxruntime4j_jni.so` is patched in `android/app/src/main/jniLibs/<abi>/` to require symbol version `VERS_1.28.2` so it resolves against sherpa_onnx's bundled `libonnxruntime.so`. Using the 1.28.0 JNI libraries avoids 4 KB-alignment load failures on 16 KB-page Android 15/16 devices. See `android/app/build.gradle.kts`.
+- ⚠️ **ONNX Runtime JNI workaround** — `onnxruntime-android` 1.28.0's 16 KB-aligned `libonnxruntime4j_jni.so` is patched in `android/app/src/main/jniLibs/<abi>/` to require symbol version `VERS_1.28.2` so it resolves against sherpa_onnx's bundled `libonnxruntime.so`. Both the ELF version-need name and its matching GNU version hash (`vna_hash` in `.gnu.version_r`) must be updated: 1.28.2 defines `VERS_1.28.2` with hash `0x027bfe82`, whereas the unpatched 1.28.0 JNI libraries carried `VERS_1.28.0`'s hash (`0x027bfe80`), which made `OrtGetApiBase` fail to resolve at runtime with `UnsatisfiedLinkError`. All four ABIs are patched (`vna_hash = 0x027bfe82`; ELF64 for arm64-v8a/x86_64, ELF32 for armeabi-v7a/x86). Using the 1.28.0 JNI libraries avoids 4 KB-alignment load failures on 16 KB-page Android 15/16 devices. See `android/app/build.gradle.kts`.
+- ✅ **Voice turn handoff fix (1.0.3)** — Android emits the `transcribing` state before the `audioCaptured` event during a voice turn. The Flutter controller previously treated the resulting `thinking` phase as "another turn is already running" and discarded the captured audio, so spoken commands never reached local Whisper and the native turn timed out. Spoken and wake-word turns now process the new capture, while typed-command mid-turn collisions remain guarded.
+- ✅ **Release R8 keep rules (1.0.3)** — `android/app/proguard-rules.pro` keeps `ai.onnxruntime.**` from being renamed/stripped by R8. The ONNX Runtime JNI bridge resolves classes such as `TensorInfo` by name, so without this rule minified release builds aborted on the first wake-word inference (`java_class == null` in `convertToTensorInfo`).
 
 ### Troubleshooting
 
